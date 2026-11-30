@@ -6,6 +6,7 @@
 #   python3 baidu-upload.py -file ./a.zip -dest /备份/ -parallel 40 -norapid
 #   python3 baidu-upload.py -file '/content/gofile-dl/bd/*.*' -dest /备份/
 #   python3 baidu-upload.py -file ./a.zip -dest /备份/ -v        # 详细模式: 每个分片进度/实时速度/重试情况
+#   python3 baidu-upload.py -file ./a.zip -host c2,c10,d         # 指定多条线路, 每个分片随机选一条
 #
 # 文件过滤 (语法同 rclone, 先用 -n 预览再上传):
 #   python3 baidu-upload.py -file './*' -exclude '*.tmp' -exclude '*.part' -n
@@ -31,7 +32,7 @@
 #   rsync     与 size 相同
 # 分片: <8GB 用 4MB，>=8GB 用 16MB，>=32GB 用 64MB; 单文件最多 1000 片, 超过就自动加大分片。
 #
-# 线路阶梯 (c10 -> c9 -> c8 ... -> c1, 到底再回 c10):
+# 线路阶梯 (c10 -> c9 -> c8 ... -> c3 -> c2 -> c -> d, 到底再回 c10; 没有 c1, 对应的是 c.pcs.baidu.com 即 c):
 #   1) 普通接口 (列目录/precreate/create/locateupload 等): 同一条线路连续 2 次连不上 (超时/握手失败/连接重置/DNS 失败),
 #      就换到 c10.pcs.baidu.com, 再连续 2 次连不上换 c9, 然后 c8 ... 倒序往下。
 #      注意: xpan 接口官方只在 pan.baidu.com, 备用线路返回的不是 JSON 接口数据时一律当作失败继续换, 不会把乱码当成功。
@@ -39,6 +40,34 @@
 #      就换到下一条阶梯线路 c10 -> c9 -> c8 ...; 接口报错 (errno) 说明线路是通的, 不计入这两个连续计数。
 #   -switch-conn / -switch-slow / -line-top 可以改这三个数字; -apifallback=false 可关闭普通接口的阶梯切换。
 #   开了 -rotatehost 时分片仍保持原来的逐次轮换。
+#
+# 网速上限探测 (新):
+#   上传开始 -cap-after 秒 (默认 180 = 3 分钟) 后启动, 之后每秒都在查: 取 "过去连续 -cap-window 秒 (默认 10) 的速度中位数",
+#   历史上出现过的最高的那个中位数就是 "网速上限" (启动那一刻先取前 3 分钟里最高的稳定中位数, 再继续往上刷新)。
+#   取的是连续 10 秒的中位数, 瞬时的尖峰不算, 只认稳定住以后的高速度。-cap-keep N 可以只看最近 N 分钟 (默认 0 = 历史最高)。
+#   速度统计的是 "有效上传字节": 同一个分片并发重复上传时只算一份, 重复上传不会把速度虚报高。
+#   启动之后每秒拿 "最近 10 秒的总速度中位数" 和网速上限比较, 比上限慢 -slow-drop (默认 1/3, 即低于上限的 2/3) 就算 "总速度偏低"。
+#   只有真的有分片在上传时才判断 (扫描 MD5 / 校验 / 排队时不算); 网速上限还没启动 (头 3 分钟) 不判断。
+#
+# 并发重试 (新, 同一个分片多条线路竞速, 谁先传完谁赢, 其余线路立刻中断, 不再传这个分片):
+#   1) 分片失败重试时: 这一次重试同时走 -race 条线路 (默认 3 条: 当前线路 + 阶梯里的 c10 c9 c8 ...), 一条成功其余就取消。
+#      同一轮里每条线路只出现一次: 已经在这一轮里的线路 (比如优先测试的 c2 c10) 不会在阶梯补位时再出现第二次。
+#   2) 总速度偏低 (相对网速上限) 时: 正在上传、且速度低于 "网速上限 / 当前并发分片数" 的 2/3 的分片,
+#      超过 -hedge-after 秒 (默认 5) 还没传完, 就给这个分片追加一条新线路并发上传, 最多 -race 条同时跑。
+#      追加的并发总数有上限 (并发分片数的一半), 避免把带宽全浪费在重复上传上。
+#   -race 1 可以关闭并发重试。
+#
+# 智能择优线路 (默认测速, 改):
+#   - 优先测试 c2,c10,c5,d (-prefer): 优先线路测得更勤, 但同一轮 (同一时刻正在测速的这批分片) 里每条线路只测一次,
+#     不会 c2 c10 在一轮里出现两次。同时测速的分片数改成智能: 至少 5 个 (-probes 固定数量),
+#     并发分片很多时按 1/4 增加; 总速度偏低时增加到 1/2。
+#   - 总速度偏低 (相对网速上限) 时: c10 c9 c8 ... c3 c2 c d 全部加入测速候选, 并且每个测速分片会同时在 -race 条线路上竞速测速,
+#     哪条先传完, 其他线路就不再测这个分片 (没传完的线路按已传部分估速, 一并参与择优)。
+#   - -host c2,c10,d 支持指定多条线路: 每个分片随机选其中一条 (冷却中的线路跳过)。指定线路时智能择优默认待命,
+#     满足下面任意一条才启用 (启用后一直开着, 指定的线路作为优先测试线路):
+#       a) 连续 -smart-slow-secs 秒 (默认 200) 总速度比网速上限慢 -slow-drop (1/3)
+#       b) 所有分片连续重试的总次数超过 -smart-retries (默认 30; 期间只要有一个分片上传成功就从 0 重新数)
+#     没指定 -host 时, 智能择优从一开始就开启, 同上。
 #
 # 线路冷却 (所有模式都生效, 含智能择优 / -rotatehost / -nosmart / -host 指定线路):
 #   同一条 pcs 线路 (所有分片、所有请求合计) 连续 3 次 "完全连不上" (-cool-fails), 就冷却 300 秒 (-cooldown, 0 关闭):
@@ -51,6 +80,7 @@
 #     - 传到一半被重置/断开、响应不是 JSON、接口返回 errno
 #     - 本地文件读取错误
 #   智能择优自己的线路冷却 (LineSelector) 也是同样的标准: 只有 "完全连不上" 连续 -cool-fails 次才冷却, 速度低只影响测速排名, 不冷却。
+#   并发竞速时被取消的线路 (别的线路先传完了) 不算失败, 不计入任何计数。
 #
 # 零速度快速判定 (-nodata-timeout, 默认 6 秒):
 #   分片还没发完时, 连续 6 秒没有任何新数据 (包括连接/握手阶段一个字节都没发出去) 就立刻中断本次尝试, 不再等 -timeout 的整体时限。
@@ -61,6 +91,7 @@
 #
 # -v 详细模式会额外打印:
 #   - 每个分片的开始/完成 (大小、用时、速度、线路), 失败原因与重试 (第几次、连不上/太慢的连续次数、换到哪条线路、等待多久)
+#   - 并发竞速: 哪几条线路同时传这个分片、谁先传完、追加了哪条线路
 #   - 每 3 秒列出所有正在上传的分片: 实时速度、重试次数、本次用时 (等待重试的分片也会列出)
 #   - 每 20 秒一行文件总进度: 百分比、实时速度、平均速度、活跃分片数、已完成分片数、重试数、总用时、ETA
 #   - 文件大小/分片数、存在性检查、precreate、create、校验等各步骤信息
@@ -74,9 +105,11 @@ import http.client
 import json
 import os
 import posixpath
+import random
 import re
 import socket
 import ssl
+import statistics
 import sys
 import threading
 import time
@@ -107,18 +140,26 @@ SLICE_RETRY = 30  # 单个分片最多尝试次数 (要够走完 "连续 10 次�
 NET_RETRY = 12  # 普通接口 (非分片) 遇到网络错误时的最大尝试次数 (每条线路 2 次, 够走 6 条线路)
 CONN_SWITCH = 2  # 连续这么多次连不上就换线路
 SLOW_SWITCH = 10  # 分片连续这么多次太慢就换线路
-LADDER_TOP = 10  # 阶梯起点: c10 -> c9 -> ... -> c1
+LADDER_TOP = 10  # 阶梯起点: c10 -> c9 -> ... -> c2 -> c -> d (没有 c1)
 COOL_FAILS = 3  # 同一条线路 (所有分片合计) 连续这么多次完全连不上, 就进入冷却 (冷却时长 HOST_COOLDOWN)
 NODATA_TIMEOUT = 6  # 分片发送中连续这么多秒没有任何新数据 (含一个字节都没发出去) 就立刻中断, 不等整体时限
 MAX_SLICES = 1000  # 单个文件最多切成多少个分片
-DEFAULT_PREFER = "c2,c5,d"  # 智能择优: 优先测试的线路
+DEFAULT_PREFER = "c2,c10,c5,d"  # 智能择优: 优先测试的线路
 PREFER_STRIKES = 3  # 优先线路连续这么多轮不如主线路, 就不再优先
 SWITCH_MARGIN = 1.15  # 测速线路要比主线路快 15% 以上才切换
 MIN_MAIN_SAMPLES = 3  # 主线路至少有这么多个分片样本才做比较
 MIN_PROBE_SAMPLES = 2  # 测速线路至少有这么多个样本才有资格当主线路
-MAX_CANDIDATES = 8
+MAX_CANDIDATES = 24  # 智能择优候选线路上限 (要装得下 c10..c1 + 优先线路 + locateupload 返回的线路)
+MIN_PROBES = 5  # 同时测速的分片数: 智能, 至少这么多
 HOST_COOLDOWN = 300  # 线路连续完全连不上后冷却秒数
 SPEED_WINDOW = 4.0  # 实时速度的滑动窗口秒数
+CAP_AFTER = 180  # 上传开始这么多秒后启动网速上限探测, 之后每秒都查过去连续 CAP_WINDOW 秒的中位数, 记录历史最高
+CAP_WINDOW = 10  # 网速上限取 "连续多少秒的中位数" 的最高值 (瞬时尖峰不算)
+SLOW_DROP = 1.0 / 3  # 总速度比网速上限慢这么多 (1/3) 就算偏低
+SMART_SLOW_SECS = 200  # 连续这么多秒偏低 -> 启用智能择优
+SMART_RETRIES = 30  # 所有分片连续重试总数超过这个数 -> 启用智能择优
+RACE_WIDTH = 3  # 同一个分片最多同时走几条线路 (重试 / 总速度偏低时的并发重试 / 并发测速)
+HEDGE_AFTER = 5  # 总速度偏低时, 一个分片传了多少秒还没传完 (且比应有速度慢) 才追加并发线路
 QUIET = False  # 多文件并发时关闭每个文件各自的 \r 进度行
 VERBOSE = False  # -v: 详细输出
 PRINT_LOCK = threading.Lock()
@@ -186,7 +227,22 @@ class Meter:
             return max(0.0, (self.total - b0) / dt)
 
 
-G_METER = Meter()  # 所有文件的全局已发送字节
+class Counter:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.n = 0
+
+    def add(self, d):
+        with self.lock:
+            self.n = max(0, self.n + d)
+
+    def get(self):
+        with self.lock:
+            return self.n
+
+
+G_METER = Meter()  # 所有文件的全局有效已发送字节 (同一分片并发重复上传的只算一份)
+G_ACTIVE = Counter()  # 当前正在上传的分片数 (所有文件合计)
 
 
 def norm_host(h):
@@ -213,15 +269,35 @@ def mean(xs):
     return sum(xs) / len(xs) if xs else 0.0
 
 
-def ladder_pick(k, top, avoid=()):
-    """倒序阶梯: k=0 -> c<top>, k=1 -> c<top-1> ... 到 c1 后回到 c<top>。
-    跳过 avoid 里的线路。返回 (线路, 新的 k)。"""
+def ladder_list(top):
+    """阶梯: c<top> -> c<top-1> -> ... -> c2 -> c -> d (没有 c1, 对应的是 c.pcs.baidu.com 即 c, 最后是 d)。"""
     top = max(1, int(top))
-    for j in range(top):
-        h = "https://c%d.pcs.baidu.com" % (top - (k + j) % top)
+    return ["https://c%d.pcs.baidu.com" % k for k in range(top, 1, -1)] + [
+        "https://c.pcs.baidu.com", "https://d.pcs.baidu.com"]
+
+
+def ladder_pick(k, top, avoid=()):
+    """倒序阶梯: k=0 -> c<top>, k=1 -> c<top-1> ... c2 -> c -> d, 到底后回到 c<top>。
+    跳过 avoid 里的线路。返回 (线路, 新的 k)。"""
+    lst = ladder_list(top)
+    n = len(lst)
+    for j in range(n):
+        h = lst[(k + j) % n]
         if h not in avoid:
             return h, k + j + 1
-    return "https://c%d.pcs.baidu.com" % (top - k % top), k + 1  # 全被 avoid 了: 硬着头皮按顺序来
+    return lst[k % n], k + 1  # 全被 avoid 了: 硬着头皮按顺序来
+
+
+def ladder_take(lad, top, count, avoid=()):
+    """从阶梯里连续取 count 条互不相同、不在 avoid 里的线路 (c10 -> c9 -> c8 ...), 并推进阶梯位置 lad["k"]。"""
+    out, av = [], set(avoid)
+    for _ in range(max(0, count)):
+        h, lad["k"] = ladder_pick(lad["k"], top, av)
+        if h in av:
+            break
+        out.append(h)
+        av.add(h)
+    return out
 
 
 def looks_like_api(body):
@@ -301,15 +377,161 @@ class HostHealth:
             return {h for h, e in self.st.items() if e["dead"] > now}
 
 
+class NetMonitor:
+    """网速上限探测 + 总速度偏低判定。每秒采样一次全局有效上传速度 (G_METER, 重复并发上传的字节只算一份)。
+    - 每秒算 "最近 window 秒的速度中位数" (瞬时尖峰不会拉高它)。开始上传 after 秒 (默认 3 分钟) 之后启动上限探测:
+      启动那一刻取前 after 秒里最高的稳定中位数作为起点, 之后每秒都查, 中位数超过历史最高就刷新, 网速上限 cap = 历史最高
+      (keep>0 时只看最近 keep 分钟)。
+    - 启动后每秒拿最近 window 秒的中位数和 cap 比较: 低于 cap*(1-drop) 就是偏低 (is_slow), 连续 slow_secs 秒偏低触发 on_long_slow。
+    只有真的有分片在上传 (active>0) 才判偏低, 没分片在传 (扫 MD5 / 校验 / 排队) 既不算偏低也不打断连续计数。"""
+
+    def __init__(self, meter, after=CAP_AFTER, window=CAP_WINDOW, drop=SLOW_DROP,
+                 slow_secs=SMART_SLOW_SECS, keep=0):
+        self.lock = threading.Lock()
+        self.meter = meter
+        self.window = max(3, int(window))
+        self.after = max(float(after), float(self.window) * 2)
+        self.drop = min(0.95, max(0.05, float(drop)))
+        self.slow_secs = max(1, int(slow_secs))
+        self.keep = max(0, int(keep))  # 分钟; 0 = 历史最高
+        self.cap = 0.0
+        self.armed = False  # after 秒过后启动
+        self.warm_best = 0.0  # 启动前观察到的最高稳定中位数
+        self.peak_q = collections.deque()  # keep>0 时的滑动窗口最大值队列 (时间, 中位数)
+        self.history = []  # (相对开始的秒数, 当时记录的网速上限), 只记明显的刷新
+        self.logged_cap = 0.0
+        self.logged_t = 0.0
+        self.samples = collections.deque()  # (时间, 当秒速度)
+        now = time.time()
+        self.t_start = now
+        self.last_t = now
+        self.last_total = meter.total
+        self.med = 0.0
+        self.slow_now = False
+        self.slow_streak = 0
+        self.fired = False
+        self.on_long_slow = None
+
+    @staticmethod
+    def stable_peak(speeds, w):
+        """speeds 中 '连续 w 个采样的中位数' 的最大值。"""
+        if len(speeds) < w:
+            return 0.0
+        best = 0.0
+        for i in range(len(speeds) - w + 1):
+            m = statistics.median(speeds[i:i + w])
+            if m > best:
+                best = m
+        return best
+
+    def is_slow(self):
+        return self.slow_now and self.cap > 0
+
+    def threshold(self):
+        return self.cap * (1.0 - self.drop)
+
+    def _record(self, now, med):
+        """记录一个稳定中位数, 刷新网速上限。返回需要打印的消息或 None。"""
+        if self.keep:
+            while self.peak_q and self.peak_q[-1][1] <= med:
+                self.peak_q.pop()
+            self.peak_q.append((now, med))
+            while self.peak_q and self.peak_q[0][0] < now - self.keep * 60:
+                self.peak_q.popleft()
+            new = self.peak_q[0][1]
+        else:
+            new = max(self.cap, med)
+        self.cap = new
+        # 持续刷新时别刷屏: 第一次 / 比上次打印的高 10% 以上并且隔了 10 秒才打印
+        if self.logged_cap <= 0 or (new >= self.logged_cap * 1.1 and now - self.logged_t >= 10) or \
+                (self.keep and new < self.logged_cap * 0.9 and now - self.logged_t >= 10):
+            self.logged_cap, self.logged_t = new, now
+            self.history.append((int(now - self.t_start), new))
+            return "网速上限探测: 过去连续 %ds 的速度中位数, 记录到的最高值 %s/s (已运行 %s)" % (
+                self.window, convert_size(new, 2), fmt_elapsed(now - self.t_start))
+        return None
+
+    def tick(self, now, active):
+        """每秒调用一次。"""
+        total = self.meter.total
+        dt = max(now - self.last_t, 0.2)
+        speed = max(0.0, (total - self.last_total) / dt)  # 回滚造成的负增量当 0
+        self.last_t, self.last_total = now, total
+        msgs = []
+        fire = None
+        with self.lock:
+            self.samples.append((now, speed))
+            while self.samples and self.samples[0][0] < now - self.window - 2:
+                self.samples.popleft()
+            recent = [s for t, s in self.samples if t > now - self.window]
+            med = statistics.median(recent) if len(recent) >= max(3, int(self.window * 0.8)) else None
+            self.med = med or 0.0
+
+            if med is not None:
+                if not self.armed:
+                    if med > self.warm_best:
+                        self.warm_best = med
+                    if now - self.t_start >= self.after:
+                        self.armed = True
+                        msgs.append("网速上限探测启动 (已运行 %s): 之后每秒查过去连续 %ds 的速度中位数, 记录最高值" % (
+                            fmt_elapsed(now - self.t_start), self.window))
+                        if self.warm_best > 0:
+                            m = self._record(now, self.warm_best)
+                            if m:
+                                msgs.append(m)
+                else:
+                    m = self._record(now, med) if med > 0 else None
+                    if m:
+                        msgs.append(m)
+
+            if self.armed and self.cap > 0 and active > 0 and med is not None:
+                thr = self.threshold()
+                if self.slow_now:
+                    if med >= thr * 1.1:  # 回差, 避免在阈值附近来回抖动
+                        self.slow_now = False
+                        msgs.append("总速度恢复: %s/s (网速上限 %s/s), 停止追加并发线路" % (
+                            convert_size(med, 2), convert_size(self.cap, 2)))
+                elif med < thr:
+                    self.slow_now = True
+                    msgs.append("总速度偏低: 最近 %ds 中位数 %s/s < 网速上限 %s/s 的 %d%%, 启用并发重试/并发测速" % (
+                        self.window, convert_size(med, 2), convert_size(self.cap, 2), int(round((1 - self.drop) * 100))))
+                if med < thr:
+                    self.slow_streak += 1
+                else:
+                    self.slow_streak = 0
+                if not self.fired and self.slow_streak >= self.slow_secs:
+                    self.fired = True
+                    fire = "连续 %d 秒总速度 %s/s 比网速上限 %s/s 慢 %d%% 以上" % (
+                        self.slow_streak, convert_size(med, 2), convert_size(self.cap, 2), int(round(self.drop * 100)))
+            elif active == 0:
+                self.slow_now = False
+        for m in msgs:
+            log("cap", m)
+        if fire and self.on_long_slow:
+            try:
+                self.on_long_slow(fire)
+            except Exception as e:
+                log("cap", "触发智能择优失败: %s" % e)
+
+    def summary(self):
+        with self.lock:
+            if self.cap <= 0:
+                return "未记录到网速上限 (运行时间不足 %d 秒或没有稳定上传)" % int(self.after)
+            return "网速上限 %s/s (逐步刷新记录: %s)" % (
+                convert_size(self.cap, 2),
+                ", ".join("%s@%s" % (convert_size(c, 1) + "/s", fmt_elapsed(t)) for t, c in self.history[-8:]))
+
+
 class LineSelector:
-    """智能择优线路: 始终有 slots 个分片在轮流测速, 其余分片走主线路; 测速最快且明显超过主线路就切换。"""
+    """智能择优线路: 始终有 slots 个分片在轮流测速, 其余分片走主线路; 测速最快且明显超过主线路就切换。
+    总速度偏低时由上层让测速分片在多条线路上并发竞速 (assign_race), 先传完的赢, 其余不再测这个分片。"""
 
     def __init__(self, main, prefer, slots, cooldown=HOST_COOLDOWN, cool_fails=COOL_FAILS):
         self.lock = threading.Lock()
         self.cooldown = cooldown if cooldown and cooldown > 0 else HOST_COOLDOWN
         self.cool_fails = max(1, int(cool_fails))
         self.main = main
-        self.slots = slots
+        self.slots = slots  # 由 Client 的监控线程按并发数/总速度动态更新
         self.probing = 0
         self.main_win = collections.deque(maxlen=15)
         self.stats = {}
@@ -325,7 +547,7 @@ class LineSelector:
         if not h or h in self.stats or len(self.stats) >= MAX_CANDIDATES:
             return
         self.stats[h] = {"probe": collections.deque(maxlen=3), "n": 0, "slow": 0, "cons_fail": 0, "fails": 0,
-                         "dead_until": 0.0, "prefer": prefer, "bytes": 0, "time": 0.0, "ok": 0}
+                         "dead_until": 0.0, "prefer": prefer, "bytes": 0, "time": 0.0, "ok": 0, "live": 0}
         self.hints.append(h)
 
     def add_hosts(self, hosts):
@@ -336,17 +558,20 @@ class LineSelector:
     def _speed(self, h):
         return mean(self.stats[h]["probe"])
 
-    def _pick_probe(self):
+    def _pick_probe(self, exclude=()):
+        """挑一条线路测速。同一轮 (同一时刻正在测速的这批分片) 里每条线路只测一次: 正在被别的测速分片占用的线路 (live>0)
+        排到最后, 只有候选不够用时才重复。没被占用的里面, 测得次数少的优先 (优先线路 c2 c10 ... 的次数按一半算, 所以测得更勤)。"""
         now = time.time()
-        cands = [h for h in self.hints if h != self.main and self.stats[h]["dead_until"] <= now]
+        cands = [h for h in self.hints if h != self.main and h not in exclude and self.stats[h]["dead_until"] <= now]
         if not cands:
             return None
 
         def key(h):
             st = self.stats[h]
-            return (st["n"] / (2.0 if st["prefer"] else 1.0), self.hints.index(h))  # 优先线路测得更勤
+            return (st["live"] > 0, st["n"] / (2.0 if st["prefer"] else 1.0), self.hints.index(h))
         h = min(cands, key=key)
         self.stats[h]["n"] += 1
+        self.stats[h]["live"] += 1
         return h
 
     def assign(self):
@@ -358,10 +583,28 @@ class LineSelector:
                     return h, "probe"
             return self.main, "main"
 
-    def release(self, role):
+    def assign_race(self, width, first):
+        """给一个测速分片挑 width 条线路 (first 已经由 assign 选好并计过数), 这个分片在它们上面并发测速。
+        同一个分片里线路互不相同; 没测过的线路 (比如刚加入的 c10 c9 c8 ...) 排前面; 冷却中的线路和主线路不参与;
+        正在被别的测速分片占用的线路尽量避开。"""
+        with self.lock:
+            out = [first] if first else []
+            while len(out) < width:
+                h = self._pick_probe(exclude=out)
+                if not h:
+                    break
+                out.append(h)
+            return out
+
+    def release(self, role, hosts=()):
+        """测速分片结束: 归还占用的测速名额, 并把它占用的线路标记为空闲。"""
         if role == "probe":
             with self.lock:
                 self.probing -= 1
+                for h in hosts or ():
+                    st = self.stats.get(h)
+                    if st is not None and st["live"] > 0:
+                        st["live"] -= 1
 
     def order(self, first=None):
         with self.lock:
@@ -462,7 +705,7 @@ class LineSelector:
                 self._switch(best, "测速 %s/s > 主线路 %s/s" % (convert_size(best_speed, 1), convert_size(main_mean, 1)))
 
     def note_live(self, host, speed):
-        """用进行中的分片速度更新择优, 不必等一整片传完。"""
+        """用进行中的分片速度 (或竞速时没传完的线路已传部分) 更新择优, 不必等一整片传完。"""
         if speed <= 0:
             return
         with self.lock:
@@ -574,7 +817,7 @@ class Cancel:
     def __init__(self):
         self._ev = threading.Event()
         self.reason = ""
-        self.kind = ""  # "nodata": 一直没有数据 (按完全连不上算); "deadline": 超过整体时限 (按太慢算)
+        self.kind = ""  # "nodata": 一直没有数据 (按完全连不上算); "deadline": 超过整体时限 (按太慢算); "lost": 并发竞速输了 (不算失败)
         self._conn = None
         self._lock = threading.Lock()
 
@@ -611,7 +854,8 @@ class Cancel:
 
 
 class Inflight:
-    """正在发送的分片。单次时限一到就中断本次尝试 (是否换线由 upload_slice 按连续次数决定)。"""
+    """正在发送的分片尝试 (同一个分片并发竞速时有多个, 以 key 区分)。
+    单次时限一到就中断本次尝试 (是否换线由 upload_slice 按连续次数决定)。"""
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -619,10 +863,11 @@ class Inflight:
         self.tick = 0
         self.explained = False
 
-    def begin(self, seq, host, cancel, size, budget=None):
+    def begin(self, key, seq, host, cancel, size, budget=None):
         now = time.time()
         with self.lock:
-            self.items[seq] = {
+            self.items[key] = {
+                "seq": seq,
                 "host": norm_host(host) or host,
                 "cancel": cancel,
                 "t0": now,
@@ -632,19 +877,19 @@ class Inflight:
                 "budget": budget,
             }
 
-    def add(self, seq, n):
+    def add(self, key, n):
         if n <= 0:
             return
         with self.lock:
-            st = self.items.get(seq)
+            st = self.items.get(key)
             if not st or st["cancel"].is_set():
                 return
             st["sent"] += n
             st["last"] = time.time()
 
-    def end(self, seq):
+    def end(self, key):
         with self.lock:
-            self.items.pop(seq, None)
+            self.items.pop(key, None)
 
     def poll(self, timeout, nodata, sel, log_fn=None, total=0):
         """每秒由 guard 线程调用一次。
@@ -656,9 +901,10 @@ class Inflight:
         self.tick += 1
         with self.lock:
             notes, by_host = [], {}
-            for seq, st in self.items.items():
+            for key, st in self.items.items():
                 if st["cancel"] is None or st["cancel"].is_set():
                     continue
+                seq = st["seq"]
                 el = now - st["t0"]
                 idle = now - st["last"]
                 spd = st["sent"] / el if el >= 0.3 else 0.0
@@ -699,6 +945,188 @@ class ApiError(Exception):
         self.code = code
         self.body = body
         super().__init__("百度接口错误 errno=%s: %s" % (code, body))
+
+
+def classify_failure(e, cancel, sent):
+    """判定一次分片尝试失败的类型。返回 (类别, 是否完全连不上, 标签):
+      api   接口返回 errno / 响应不是 JSON... 线路是通的
+      local 本地文件错误, 跟线路无关
+      slow  有数据发出去, 但超过时限没传完 (太慢)
+      conn  连不上 / 连续无数据 / 传到一半中断。其中 "完全连不上" (一个字节没发出去, 或连续 nodata 秒无数据) 才计入线路冷却"""
+    if isinstance(e, ApiError):
+        return "api", False, "接口报错"
+    if isinstance(e, LocalFileError):
+        return "local", False, "本地文件错误"
+    timed_out = is_timeout(e) or cancel.is_set()
+    if timed_out and sent > 0 and cancel.kind != "nodata":
+        return "slow", False, "太慢"
+    if cancel.kind == "nodata":
+        return "conn", True, "无数据"
+    if sent == 0:
+        return "conn", True, "连不上"
+    return "conn", False, "传输中断"
+
+
+class SliceProgress:
+    """同一个分片的多个并发尝试合并计数: 只把 '最快那一路已传的字节' 计入进度/速度,
+    重复上传的字节不会虚报速度; 某一路失败/被取消时它的字节被扣掉 (负数), 整轮失败则全部回滚。"""
+
+    def __init__(self, cb):
+        self.lock = threading.Lock()
+        self.cb = cb
+        self.sent = {}
+        self.best = 0
+
+    def add(self, aid, n):
+        with self.lock:
+            cur = max(0, self.sent.get(aid, 0) + n)
+            self.sent[aid] = cur
+            nb = max(self.sent.values())
+            d = nb - self.best
+            self.best = nb
+        if d and self.cb:
+            self.cb(d)
+
+
+class SliceRace:
+    """同一个分片在一轮里同时走多条线路 (重试时的 c10 c9 c8 ..., 总速度偏低时追加的并发线路, 智能择优的并发测速),
+    谁先上传成功谁赢, 其余的立刻中断 (关 socket), 不再传这个分片。被中断的线路不算失败。
+    每条线路各自一个线程; 调用 run() 的线程负责等结果, 并按 hedge_fn 的判断追加新线路。"""
+
+    def __init__(self, client, remote, upload_id, seq, src, agg, inflight, limit, report, rnd, on_partial, lg, label):
+        self.c = client
+        self.remote, self.upload_id, self.seq, self.src = remote, upload_id, seq, src
+        self.agg, self.inflight, self.limit = agg, inflight, limit
+        self.report, self.rnd, self.on_partial = report, rnd, on_partial
+        self.lg, self.label = lg, label
+        self.cv = threading.Condition()
+        self.items = []
+        self.winner = None
+        self.t0 = time.time()
+        self.last_launch = self.t0
+        self.next_aid = 0
+
+    def alive_hosts(self):
+        with self.cv:
+            return [it["host"] for it in self.items if it["res"] is None]
+
+    def all_hosts(self):
+        with self.cv:
+            return [it["host"] for it in self.items]
+
+    def launch(self, host, hedge=False):
+        with self.cv:
+            if self.winner is not None:
+                return False
+            it = {"aid": self.next_aid, "host": host, "cancel": Cancel(), "t0": time.time(), "res": None,
+                  "stat": {"sent": 0}, "hedge": hedge, "thread": None}
+            self.next_aid += 1
+            self.items.append(it)
+            self.last_launch = it["t0"]
+        if hedge:
+            self.c.hedge_enter()
+        th = threading.Thread(target=self._run, args=(it,), daemon=True)
+        it["thread"] = th
+        th.start()
+        return True
+
+    def _run(self, it):
+        c = self.c
+        host, cancel, aid = it["host"], it["cancel"], it["aid"]
+        key = (self.seq, aid)
+        t0 = it["t0"]
+        deadline = (t0 + self.limit) if self.limit else None
+        if self.inflight is not None:
+            self.inflight.begin(key, self.seq, host, cancel, self.src[2], self.limit)
+
+        def prog(k):
+            self.agg.add(aid, k)
+            if k > 0 and self.inflight is not None:
+                self.inflight.add(key, k)
+
+        try:
+            body = c.post_slice(host, self.remote, self.upload_id, self.seq, self.src, prog, cancel, deadline, it["stat"])
+            res = {"ok": True, "body": body}
+        except Exception as e:
+            res = {"ok": False, "err": e}
+        finally:
+            if self.inflight is not None:
+                self.inflight.end(key)
+            if it["hedge"]:
+                c.hedge_leave()
+        el = time.time() - t0
+        sent = it["stat"].get("sent", 0)
+        res["el"], res["sent"] = el, sent
+
+        won = False
+        losers = []
+        if res["ok"]:
+            with self.cv:
+                if self.winner is None:
+                    self.winner = it
+                    won = True
+                    losers = [o for o in self.items if o is not it and o["res"] is None]
+                    for o in losers:
+                        o["cancel"].set("同一分片已被线路 %s 先传完" % short_host(host), "lost")
+                it["res"] = res
+                self.cv.notify_all()
+            if won:
+                c.health.ok(host)
+                if self.report:
+                    self.report(host, self.src[2], el, True, self.rnd)
+                if losers and self.lg:
+                    self.lg("%s 线路 %s 先传完 (用时 %.1fs), 其余线路 %s 不再传这个分片" % (
+                        self.label, short_host(host), el, "+".join(short_host(o["host"]) for o in losers)))
+            return
+
+        e = res["err"]
+        if cancel.kind == "lost":
+            res["lost"] = True  # 输了竞速, 不算失败: 不动线路冷却/连续计数
+            if self.on_partial and sent > 0 and el >= 3:
+                try:
+                    self.on_partial(host, sent, el)  # 没传完, 按已传部分估个速度给智能择优参考
+                except Exception:
+                    pass
+        else:
+            cls, down, lab = classify_failure(e, cancel, sent)
+            res.update(cls=cls, down=down, label=lab, timed_out=(is_timeout(e) or cancel.is_set()))
+            if down:
+                c.health.fail(host)  # 只有完全连不上才计入线路冷却
+            elif cls != "local":
+                c.health.ok(host, False)  # 线路是通的: 清零连续计数, 不冷却
+            if self.report and cls not in ("api", "local"):
+                self.report(host, 0, el, False, self.rnd, down)
+        with self.cv:
+            it["res"] = res
+            self.cv.notify_all()
+
+    def run(self, hosts, hedge_fn=None, on_hedge=None):
+        for h in hosts:
+            self.launch(h)
+        while True:
+            with self.cv:
+                if self.winner is not None or all(it["res"] is not None for it in self.items):
+                    break
+                self.cv.wait(1.0)
+                if self.winner is not None or all(it["res"] is not None for it in self.items):
+                    break
+            if hedge_fn:
+                h = hedge_fn(self)
+                if h and self.launch(h, hedge=True):
+                    if self.lg:
+                        self.lg("%s 总速度偏低 (网速上限 %s/s), 同一分片并发重试: 追加线路 %s (已有 %s)" % (
+                            self.label, convert_size(self.c.netmon.cap, 2), short_host(h),
+                            "+".join(short_host(x) for x in self.alive_hosts() if x != h)))
+                    if on_hedge:
+                        on_hedge(self.alive_hosts())
+        with self.cv:
+            for it in self.items:
+                if it["res"] is None:
+                    it["cancel"].set("本轮已结束", "lost")
+        end = time.time() + 1.5
+        for it in self.items:
+            if it["thread"] is not None:
+                it["thread"].join(max(0.0, end - time.time()))
 
 
 def convert_size(n, prec=6):
@@ -799,9 +1227,14 @@ class Client:
     def __init__(self, cfg_path, parallel=4, rotate_host=False, norefresh=False, slice_timeout=60.0,
                  line_host=None, smart=True, prefer=DEFAULT_PREFER, probes=0,
                  conn_switch=CONN_SWITCH, slow_switch=SLOW_SWITCH, ladder_top=LADDER_TOP, api_fallback=True,
-                 nodata_timeout=NODATA_TIMEOUT, cooldown=HOST_COOLDOWN, cool_fails=COOL_FAILS):
+                 nodata_timeout=NODATA_TIMEOUT, cooldown=HOST_COOLDOWN, cool_fails=COOL_FAILS,
+                 transfers=1, race_width=RACE_WIDTH, hedge_after=HEDGE_AFTER, smart_retries=SMART_RETRIES,
+                 cap_after=CAP_AFTER, cap_window=CAP_WINDOW, slow_drop=SLOW_DROP,
+                 smart_slow_secs=SMART_SLOW_SECS, cap_keep=0):
         self.cfg_path = cfg_path
         self.parallel = parallel if parallel > 0 else 20
+        self.transfers = max(1, int(transfers))
+        self.total_conc = self.parallel * self.transfers  # 同时上传的分片数上限 (所有文件合计)
         self.rotate_host = rotate_host
         self.norefresh = norefresh
         self.slice_timeout = slice_timeout if slice_timeout and slice_timeout > 0 else None
@@ -813,15 +1246,40 @@ class Client:
         self.health = HostHealth(cooldown, cool_fails)  # 全局线路冷却 (任何模式都生效, 只统计完全连不上)
         self.lock = threading.Lock()
         self.refreshed_at = 0.0
-        self.user_line = bool(norm_host(line_host)) and not rotate_host  # 用户指定了线路
-        self.line_host = norm_host(line_host) if self.user_line else FIXED_HOST
+
+        # 并发重试 / 网速上限 / 智能择优触发
+        self.race_width = max(1, int(race_width))  # 同一分片最多同时走几条线路, 1 = 不并发
+        self.hedge_after = max(1.0, float(hedge_after))
+        self.hedge_limit = max(2, self.total_conc // 2)  # 追加的并发线路总数上限, 避免把带宽全花在重复上传上
+        self.hedges_active = 0
+        self.hlock = threading.Lock()
+        self.smart_retries = max(1, int(smart_retries))
+        self.retry_streak = 0  # 所有分片连续重试总数, 任何一个分片上传成功就清零
+        self.rlock = threading.Lock()
+        self.smart_lock = threading.Lock()
+        self.smart_noted = False
+        self._ladder_added = False
+        self._mon_stop = None
+        self.netmon = NetMonitor(G_METER, cap_after, cap_window, slow_drop, smart_slow_secs, cap_keep)
+        self.netmon.on_long_slow = self.activate_smart
+        self.probes_fixed = int(probes) if probes and probes > 0 else 0
+
+        # -host 支持多条线路 (逗号分隔), 每个分片随机选一条
+        self.user_lines = []
+        if not rotate_host:
+            for x in str(line_host or "").split(","):
+                h = norm_host(x)
+                if h and h not in self.user_lines:
+                    self.user_lines.append(h)
+        self.user_line = bool(self.user_lines)  # 用户指定了线路
+        self.line_host = self.user_lines[0] if self.user_lines else FIXED_HOST
         self.smart = bool(smart) and not rotate_host and self.parallel >= 2
         self.selector = None
         if self.smart:
-            slots = probes if probes and probes > 0 else max(1, min(5, self.parallel // 4))
-            slots = min(slots, max(1, self.parallel - 1))
-            self.selector = LineSelector(self.line_host, [x for x in str(prefer or "").split(",") if x.strip()], slots,
-                                         cooldown, cool_fails)
+            prefer_list = list(self.user_lines) + [x for x in str(prefer or "").split(",") if x.strip()]
+            self.selector = LineSelector(self.line_host, prefer_list, self.calc_probe_slots(), cooldown, cool_fails)
+        # 没指定线路: 智能择优一开始就开; 指定了线路: 待命, 等 "连续慢" 或 "连续重试太多" 触发
+        self.smart_active = self.selector is not None and not self.user_line
         if self.selector is not None:
             self.health.on_cool = lambda h: self.selector.fallback_from(h, self.health.cooldown)
         self.dir_lock = threading.Lock()
@@ -832,6 +1290,129 @@ class Client:
         for k in need:
             if not self.cfg.get(k):
                 raise SystemExit("config 中 %s 不能为空" % " / ".join(need))
+
+    # ---------- 智能择优 / 并发重试 的辅助 ----------
+
+    def calc_probe_slots(self):
+        """同时测速的分片数: 智能, 至少 MIN_PROBES (5) 个; 并发分片多时按 1/4 增加; 总速度偏低时增加到 1/2。-probes 可固定。"""
+        total = max(1, self.total_conc)
+        if self.probes_fixed:
+            n = self.probes_fixed
+        else:
+            n = max(MIN_PROBES, total // 4)
+            if self.netmon.is_slow():
+                n = max(n, total // 2)
+        return max(1, min(n, total - 1)) if total > 1 else 1
+
+    def first_host(self):
+        """分片第一次尝试用的线路: 指定了多条就随机选一条 (冷却中的跳过), 否则默认 c2。"""
+        if self.user_lines:
+            alive = [h for h in self.user_lines if not self.health.is_dead(h)] or self.user_lines
+            return random.choice(alive)
+        return self.line_host
+
+    def activate_smart(self, reason):
+        with self.smart_lock:
+            if self.smart_active:
+                return False
+            if self.selector is None:
+                if not self.smart_noted:
+                    self.smart_noted = True
+                    log("smart", "已满足启用智能择优的条件 (%s), 但智能择优已关闭 (-nosmart / -rotatehost / 并发数 < 2), 继续使用当前线路和并发重试" % reason)
+                return False
+            self.smart_active = True
+        log("smart", "启用智能择优线路: %s" % reason)
+        return True
+
+    def note_success(self):
+        with self.rlock:
+            self.retry_streak = 0
+
+    def note_retry(self):
+        with self.rlock:
+            self.retry_streak += 1
+            n = self.retry_streak
+        if n > self.smart_retries:
+            self.activate_smart("所有分片连续重试共 %d 次 (超过 %d 次, 期间没有任何分片上传成功)" % (n, self.smart_retries))
+
+    def hedge_enter(self):
+        with self.hlock:
+            self.hedges_active += 1
+
+    def hedge_leave(self):
+        with self.hlock:
+            self.hedges_active = max(0, self.hedges_active - 1)
+
+    def _hedge_host(self, race, lad, pool=None):
+        """总速度偏低 (相对网速上限) 时, 给跑得慢的分片追加一条并发线路。返回线路, 不需要追加返回 None。
+        条件: 总速度偏低 + 本轮还有空位 + 距离上次启动线路已超过 hedge_after 秒 +
+              这个分片的速度低于 '网速上限 / 当前并发分片数' 的 (1 - drop) + 追加总数没超上限。"""
+        if self.race_width <= 1 or not self.netmon.is_slow():
+            return None
+        if len(race.alive_hosts()) >= self.race_width:
+            return None
+        now = time.time()
+        if now - race.last_launch < self.hedge_after or now - race.t0 < self.hedge_after:
+            return None
+        share = self.netmon.cap / max(1, G_ACTIVE.get())
+        spd = race.agg.best / max(now - race.t0, 1e-3)
+        if spd >= share * (1.0 - self.netmon.drop):
+            return None  # 这个分片的速度不算慢, 不用追加
+        with self.hlock:
+            if self.hedges_active >= self.hedge_limit:
+                return None
+        avoid = set(race.all_hosts()) | self.health.dead_set()
+        cand = None
+        if pool is not None:  # -rotatehost: 从服务器列表里按顺序找
+            for h in pool:
+                if h not in avoid:
+                    cand = h
+                    break
+        else:
+            if self.smart_active and self.selector is not None:
+                for h in self.selector.order():  # 已测速的从快到慢
+                    if h not in avoid:
+                        cand = h
+                        break
+            elif self.user_lines:
+                ul = list(self.user_lines)
+                random.shuffle(ul)
+                for h in ul:
+                    if h not in avoid:
+                        cand = h
+                        break
+            if cand is None:
+                got = ladder_take(lad, self.ladder_top, 1, avoid)
+                cand = got[0] if got else None
+        return cand
+
+    def start_monitor(self):
+        """后台线程: 每秒采样总速度 (网速上限探测/偏低判定), 动态调整测速分片数; 总速度偏低时把 c10..c1 加进测速候选。"""
+        if self._mon_stop is not None:
+            return
+        self._mon_stop = threading.Event()
+        stop = self._mon_stop
+
+        def loop():
+            while not stop.wait(1):
+                try:
+                    self.netmon.tick(time.time(), G_ACTIVE.get())
+                    sel = self.selector
+                    if sel is not None:
+                        sel.slots = self.calc_probe_slots()
+                        if self.smart_active and self.netmon.is_slow() and not self._ladder_added:
+                            self._ladder_added = True
+                            sel.add_hosts(ladder_list(self.ladder_top))
+                            log("smart", "总速度偏低, 测速候选加入 c%d -> c2 -> c -> d, 测速分片同时在 %d 条线路上竞速" % (
+                                self.ladder_top, self.race_width))
+                except Exception as e:
+                    log("cap", "监控线程出错: %s" % e)
+
+        threading.Thread(target=loop, daemon=True).start()
+
+    def stop_monitor(self):
+        if self._mon_stop is not None:
+            self._mon_stop.set()
 
     def save(self):
         tmp = self.cfg_path + ".tmp"
@@ -1155,24 +1736,32 @@ class Client:
             if not ok and body.sent and progress:
                 progress(-body.sent)  # 失败: 回滚这次尝试已计入的字节, 重试时不会重复统计
 
-    def upload_slice(self, remote, upload_id, seq, src, progress, hosts, hosts_cb=None, report=None, rotate=False,
-                     lg=None, on_retry=None, total=0, tag="", on_attempt=None, on_wait=None):
-        """上传一个分片。
-        线路切换规则 (未开 -rotatehost 时):
+    def upload_slice(self, remote, upload_id, seq, src, progress, hosts, hosts_cb=None, report=None,
+                     lg=None, on_retry=None, total=0, tag="", inflight=None, on_round=None, on_hedge=None,
+                     on_wait=None, on_partial=None, start_hosts=None):
+        """上传一个分片。每一轮 (一次尝试) 可以同时走多条线路竞速 (SliceRace), 谁先成功谁赢, 其余立刻中断。
+        什么时候并发:
+          - 重试时 (第 2 轮起): 当前线路 + 阶梯里的 c10 c9 c8 ... 共 race_width 条一起上
+          - 总速度偏低 (相对网速上限) 时: 本分片速度太慢就追加新线路 (同一分片并发重试), 最多 race_width 条
+          - 智能择优的测速分片在总速度偏低时由调用方给 start_hosts (多条线路并发测速)
+        线路切换规则 (未开 -rotatehost 时, 主线路):
           - 连续 conn_switch 次连不上 (一个字节都没发出去就失败, 或连续 nodata 秒没有新数据) -> 换线路
           - 连续 slow_switch 次太慢 (发出了数据但超过时限没传完) -> 换线路
-          换线顺序: c10 -> c9 -> c8 ... -> c1 -> c10 ...
+          换线顺序: c10 -> c9 -> c8 ... -> c2 -> c -> d -> c10 ...
           接口返回 errno 说明线路是通的, 不计入这两个连续计数。
-        线路冷却 (所有模式都生效):
+        线路冷却 (所有模式都生效, 在 SliceRace 里逐条线路统计):
           只有 "完全连不上" (一个字节都没发出去 / nodata 秒无任何新数据) 才计入冷却;
-          速度低 (有速度但超时限)、传到一半断开、接口报错、本地文件错误都不冷却。"""
-        hosts = hosts or [self.line_host]
+          速度低 (有速度但超时限)、传到一半断开、接口报错、本地文件错误、竞速输掉被取消都不冷却。"""
+        hosts = hosts or [self.first_host()]
         idx = 0  # 仅 -rotatehost 模式使用
-        host = hosts[0]
+        host = (start_hosts or hosts)[0]
         last = None
-        conn_fail = slow_fail = ladder_k = 0
+        conn_fail = slow_fail = 0
+        lad = {"k": 0}  # 这个分片自己的阶梯位置
         n = src[2]
         label = "分片 %d/%d" % (seq + 1, total) if total else "分片 %d" % (seq + 1)
+        agg = SliceProgress(progress)  # 并发上传同一分片时只计最快那一路的字节
+        width = max(1, self.race_width)
         for i in range(SLICE_RETRY):
             if i > 0 and isinstance(last, ApiError) and last.code in EXPIRED_CODES:
                 self.ensure_token(True)
@@ -1190,134 +1779,153 @@ class Client:
             elif self.health.is_dead(host):
                 # 这条线路已经被别的分片判定冷却了, 不再等自己连续失败, 直接换
                 old = host
-                host, ladder_k = ladder_pick(ladder_k, self.ladder_top, {old} | self.health.dead_set())
+                got = ladder_take(lad, self.ladder_top, 1, {old} | self.health.dead_set())
+                host = got[0] if got else old
                 conn_fail = slow_fail = 0
                 if lg:
                     lg("%s 线路 %s 冷却中, 直接换到 %s" % (label, short_host(old), short_host(host)))
-            t0 = time.time()
-            # 每一次尝试都是同一个时限, 不随重试次数放宽
-            limit = self.slice_timeout if self.slice_timeout else None
-            deadline = (t0 + limit) if limit else None
-            cancel = Cancel()
-            stat = {"sent": 0}
-            if on_attempt:
-                on_attempt(host, i, cancel, limit)
+
+            # 本轮用哪些线路
+            round_hosts = list(start_hosts) if (i == 0 and start_hosts) else [host]
+            if i > 0 and width > 1:
+                avoid = set(round_hosts) | self.health.dead_set()
+                if self.rotate_host:
+                    extra = []
+                    for j in range(1, len(hosts)):
+                        h = hosts[(idx + j) % len(hosts)]
+                        if h not in avoid and h not in extra:
+                            extra.append(h)
+                        if len(extra) >= width - 1:
+                            break
+                else:
+                    extra = ladder_take(lad, self.ladder_top, width - 1, avoid)  # c10 c9 c8 ...
+                round_hosts += extra
+            limit = self.slice_timeout if self.slice_timeout else None  # 每一次尝试都是同一个时限, 不随重试次数放宽
             if lg:
-                lg("%s 开始 %s 线路 %s%s 第 %d/%d 次%s" % (
-                    label, convert_size(n, 2), short_host(host), (" (%s)" % tag) if tag and i == 0 else "",
-                    i + 1, SLICE_RETRY, (" 时限 %ds" % int(limit)) if limit else ""))
-            try:
-                body = self.post_slice(host, remote, upload_id, seq, src, progress, cancel, deadline, stat)
-                el = time.time() - t0
-                if report:
-                    report(host, n, el, True, i)
-                self.health.ok(host)
+                lg("%s 开始 %s 线路 %s%s 第 %d/%d 次%s%s" % (
+                    label, convert_size(n, 2), "+".join(short_host(h) for h in round_hosts),
+                    (" (%s)" % tag) if tag and i == 0 else "", i + 1, SLICE_RETRY,
+                    (" 时限 %ds" % int(limit)) if limit else "",
+                    " [%d 条线路并发, 先传完的赢]" % len(round_hosts) if len(round_hosts) > 1 else ""))
+            if on_round:
+                on_round(round_hosts, i)
+
+            race = SliceRace(self, remote, upload_id, seq, src, agg, inflight, limit, report, i, on_partial, lg, label)
+            hedge_fn = None
+            if width > 1:
+                pool = hosts if self.rotate_host else None
+                hedge_fn = lambda r, lad=lad, pool=pool: self._hedge_host(r, lad, pool)
+            race.run(round_hosts, hedge_fn, on_hedge)
+
+            w = race.winner
+            if w is not None:
+                r = w["res"]
                 md5 = ""
                 try:
-                    md5 = json.loads(body).get("md5") or ""
+                    md5 = json.loads(r["body"]).get("md5") or ""
                 except Exception:
                     pass
+                self.note_success()
                 if lg:
                     lg("%s 完成 %s 用时 %.1fs 速度 %s/s 线路 %s%s" % (
-                        label, convert_size(n, 2), el, convert_size(n / max(el, 1e-3), 2), short_host(host),
-                        " (重试 %d 次后成功)" % i if i else ""))
+                        label, convert_size(n, 2), r["el"], convert_size(n / max(r["el"], 1e-3), 2),
+                        short_host(w["host"]), " (重试 %d 次后成功)" % i if i else ""))
                 return md5 or slice_md5(*src)
-            except Exception as e:
-                last = e
-                el = time.time() - t0
-                sent = stat.get("sent", 0)
-                local_err = isinstance(e, LocalFileError)
-                if isinstance(e, ApiError) and (e.code in (400, 413, 31024, 31364) or (self.norefresh and e.code in EXPIRED_CODES)):
+
+            # 这一轮所有线路都失败了 (线路冷却/智能择优的上报已经在 SliceRace 里逐条做过了)
+            fails = [it for it in race.items if it["res"] is not None and not it["res"]["ok"] and not it["res"].get("lost")]
+            errs = [it["res"]["err"] for it in fails]
+            if errs:
+                last = (next((x for x in errs if isinstance(x, ApiError) and x.code in EXPIRED_CODES), None)
+                        or next((x for x in errs if isinstance(x, ApiError)), None) or errs[0])
+            else:
+                last = RuntimeError("本轮没有任何线路返回结果")
+            for x in errs:
+                if isinstance(x, ApiError) and (x.code in (400, 413, 31024, 31364) or (self.norefresh and x.code in EXPIRED_CODES)):
                     if lg:
-                        lg("%s 失败 (不可重试): %s" % (label, err_text(e)))
-                    raise
-                timed_out = is_timeout(e) or cancel.is_set()
+                        lg("%s 失败 (不可重试): %s" % (label, err_text(x)))
+                    raise x
 
-                # 判定这次失败的类型, 更新连续计数
-                # is_conn: 算 "连不上", 用于连续 conn_switch 次换线
-                # is_down: 完全连不上 (一个字节没发出去 / nodata 无新数据), 才计入线路冷却
-                is_conn = False
-                is_down = False
-                if isinstance(e, ApiError):
-                    kind = "接口报错"
+            # 更新连续计数: 接口报错 (线路是通的) 清零; 有线路只是慢 -> 算太慢; 否则算连不上; 只有本地错误不动
+            classes = {it["res"]["cls"] for it in fails} or {"conn"}
+            timed_out = any(it["res"]["timed_out"] for it in fails)
+            if "api" in classes:
+                round_cls = "api"
+                conn_fail = slow_fail = 0
+            elif "slow" in classes:
+                round_cls = "slow"
+                slow_fail += 1
+                conn_fail = 0
+            elif "conn" in classes:
+                round_cls = "conn"
+                conn_fail += 1
+                slow_fail = 0
+            else:
+                round_cls = "local"
+
+            def brief(it):
+                r = it["res"]
+                cnt = ""
+                if r["cls"] == "slow" and round_cls == "slow":
+                    cnt = " %d/%d" % (slow_fail, self.slow_switch)
+                elif r["cls"] == "conn" and round_cls == "conn":
+                    cnt = " %d/%d" % (conn_fail, self.conn_switch)
+                return "线路 %s %s%s%s [用时 %.1fs, 已发 %s]: %s" % (
+                    short_host(it["host"]), r["label"], cnt, " 计入冷却" if r["down"] else "",
+                    r["el"], convert_size(r["sent"], 2), err_text(r["err"]))
+
+            nxt = host
+            why = ""
+            if self.rotate_host:
+                # -rotatehost: 保持原来的逐次轮换
+                if timed_out and hosts_cb:
+                    hosts = hosts_cb() or hosts
+                    idx = (hosts.index(host) + 1) % len(hosts) if host in hosts else 0
+                else:
+                    idx += 1
+                for _ in range(len(hosts)):  # 跳过冷却中的线路
+                    if not self.health.is_dead(hosts[idx % len(hosts)]):
+                        break
+                    idx += 1
+                nxt = hosts[idx % len(hosts)]
+                why = "轮换"
+            else:
+                if self.health.is_dead(host):
+                    why = "线路进入冷却"
+                elif conn_fail >= self.conn_switch:
+                    why = "连续 %d 次连不上" % conn_fail
+                elif slow_fail >= self.slow_switch:
+                    why = "连续 %d 次上传太慢" % slow_fail
+                if why:
+                    got = ladder_take(lad, self.ladder_top, 1, {host} | self.health.dead_set())
+                    if got:
+                        nxt = got[0]
                     conn_fail = slow_fail = 0
-                elif local_err:
-                    kind = "本地文件错误"  # 不动任何连续计数
-                elif timed_out and sent > 0 and cancel.kind != "nodata":
-                    kind = "太慢 %d/%d" % (slow_fail + 1, self.slow_switch)
-                    slow_fail += 1
-                    conn_fail = 0
+
+            last_try = (i == SLICE_RETRY - 1)
+            if on_retry and not last_try:
+                on_retry()
+            if not last_try:
+                self.note_retry()  # 所有分片连续重试总数超过阈值 -> 启用智能择优
+            wait = min(10, (i + 1) * 2)
+            detail = " ; ".join(brief(it) for it in fails) or "无结果"
+            el_max = max([it["res"]["el"] for it in fails] or [0.0])
+            if lg:
+                if last_try:
+                    lg("%s 第 %d/%d 次失败: %s | 已用完重试次数, 放弃" % (label, i + 1, SLICE_RETRY, detail))
                 else:
-                    conn_fail += 1
-                    slow_fail = 0
-                    is_conn = True
-                    if cancel.kind == "nodata":
-                        is_down = True
-                        kind = "无数据 %d/%d" % (conn_fail, self.conn_switch)
-                    elif sent == 0:
-                        is_down = True
-                        kind = "连不上 %d/%d" % (conn_fail, self.conn_switch)
-                    else:
-                        kind = "传输中断 %d/%d" % (conn_fail, self.conn_switch)
-
-                # 全局冷却: 只有 "完全连不上" 才算一次失败, 所有分片合计连续 cool_fails 次 -> 冷却 (任何模式都生效)
-                # 速度慢/传到一半断开/接口报错: 线路是通的, 只清零连续计数, 不冷却
-                cooled = False
-                if is_down:
-                    cooled = self.health.fail(host)
-                    kind += " 计入冷却"
-                elif not local_err:
-                    self.health.ok(host, False)
-
-                # 智能择优也一样: 接口报错/本地错误与线路无关不上报; 其余失败上报, 但只有 "完全连不上" 才计入它的冷却
-                if report and not isinstance(e, ApiError) and not local_err:
-                    report(host, 0, el, False, i, is_down)
-
-                nxt = host
-                why = ""
-                if self.rotate_host:
-                    # -rotatehost: 保持原来的逐次轮换
-                    if timed_out and hosts_cb:
-                        hosts = hosts_cb() or hosts
-                        idx = (hosts.index(host) + 1) % len(hosts) if host in hosts else 0
-                    else:
-                        idx += 1
-                    for _ in range(len(hosts)):  # 跳过冷却中的线路
-                        if not self.health.is_dead(hosts[idx % len(hosts)]):
-                            break
-                        idx += 1
-                    nxt = hosts[idx % len(hosts)]
-                else:
-                    if cooled:
-                        why = "线路进入冷却"
-                    elif conn_fail >= self.conn_switch:
-                        why = "连续 %d 次连不上" % conn_fail
-                    elif slow_fail >= self.slow_switch:
-                        why = "连续 %d 次上传太慢" % slow_fail
-                    if why:
-                        nxt, ladder_k = ladder_pick(ladder_k, self.ladder_top, {host} | self.health.dead_set())
-                        conn_fail = slow_fail = 0
-
-                last_try = (i == SLICE_RETRY - 1)
-                if on_retry and not last_try:
-                    on_retry()
-                wait = min(10, (i + 1) * 2)
-                if lg:
-                    if last_try:
-                        lg("%s 第 %d/%d 次失败 [用时 %.1fs, 已发 %s] (%s): %s | 已用完重试次数, 放弃" % (
-                            label, i + 1, SLICE_RETRY, el, convert_size(sent, 2), kind, err_text(e)))
-                    else:
-                        lg("%s 第 %d/%d 次失败 [用时 %.1fs, 已发 %s] (%s): %s | 线路 %s%s | %d 秒后重试" % (
-                            label, i + 1, SLICE_RETRY, el, convert_size(sent, 2), kind, err_text(e), short_host(host),
-                            (" -> %s 换到 %s" % (why, short_host(nxt))) if nxt != host else "", wait))
-                elif nxt != host:
-                    print("分片 %d %s, 第 %d/%d 次, 换线路 %s -> %s" % (
-                        seq, why or ("%s" % kind), i + 1, SLICE_RETRY, short_host(host), short_host(nxt)))
-                host = nxt
-                if not last_try:
-                    if on_wait:
-                        on_wait(el)
-                    time.sleep(wait)
+                    lg("%s 第 %d/%d 次失败: %s%s | %d 秒后重试" % (
+                        label, i + 1, SLICE_RETRY, detail,
+                        (" | %s, 主线路 %s -> %s" % (why, short_host(host), short_host(nxt))) if nxt != host else "",
+                        wait))
+            elif nxt != host:
+                print("分片 %d %s, 第 %d/%d 次, 换线路 %s -> %s" % (
+                    seq, why or round_cls, i + 1, SLICE_RETRY, short_host(host), short_host(nxt)))
+            host = nxt
+            if not last_try:
+                if on_wait:
+                    on_wait(el_max)
+                time.sleep(wait)
         raise last
 
     def create(self, remote, upload_id, sums, policy, block_md5):
@@ -1395,6 +2003,9 @@ class Client:
         live = {}
         inflight = Inflight()
 
+        def hosts_label(hs):
+            return "+".join(short_host(h) for h in hs)
+
         def slice_add(seq, n):
             meter.add(n)
             G_METER.add(n)
@@ -1409,11 +2020,11 @@ class Client:
                 else:
                     st["sent"] += n
 
-        def slice_begin(seq, host, attempt, nbytes):
+        def slice_begin(seq, hs, attempt, nbytes):
             now = time.time()
             with live_lock:
                 live[seq] = {
-                    "host": short_host(host),
+                    "host": hosts_label(hs),
                     "attempt": attempt,
                     "size": nbytes,
                     "sent": 0,
@@ -1422,6 +2033,12 @@ class Client:
                     "samples": collections.deque([(now, 0)]),
                     "waiting": False,
                 }
+
+        def slice_hosts(seq, hs):
+            with live_lock:
+                st = live.get(seq)
+                if st and not st["waiting"]:
+                    st["host"] = hosts_label(hs)
 
         def slice_wait(seq, elapsed):
             with live_lock:
@@ -1456,7 +2073,7 @@ class Client:
         def pick_host(seq, force=False):
             nonlocal host_list, host_at
             if not self.rotate_host and not force:
-                return [self.line_host]
+                return [self.first_host()]  # 指定了多条线路就每个分片随机选一条
             with host_lock:
                 if time.time() - host_at > 30 or not host_list or host_at == 0:
                     try:
@@ -1470,7 +2087,29 @@ class Client:
                 n = len(host_list)
                 return [host_list[(seq + i) % n] for i in range(n)] or [self.line_host]
 
-        def run_phase(seqs, smart_mode):
+        def learn_hosts():
+            if sel:
+                try:
+                    hs = self.locate_upload(remote, upload_id)
+                    sel.add_hosts(hs)
+                    vlog(fid, "locateupload 返回线路: %s" % ", ".join(short_host(h) for h in hs))
+                except Exception as e:
+                    vlog(fid, "locateupload 失败: %s" % err_text(e))
+
+        learn_lock = threading.Lock()
+        learned = [False]
+
+        def ensure_learned():
+            # 智能择优可能在上传中途才被启用 (指定 -host 时), 这时再向服务器要一次线路列表
+            if sel is None or learned[0]:
+                return
+            with learn_lock:
+                if learned[0]:
+                    return
+                learned[0] = True
+            learn_hosts()
+
+        def run_phase(seqs):
             stop = threading.Event()
             err = [None]
 
@@ -1482,41 +2121,51 @@ class Client:
                 src = (local, off, n)
                 with st_lock:
                     state["active"] += 1
+                G_ACTIVE.add(1)
 
                 def progress_one(nbytes, seq=seq):
                     if VERBOSE:
                         slice_add(seq, nbytes)
                     else:
                         progress(nbytes)
-                    if nbytes > 0:
-                        inflight.add(seq, nbytes)
 
-                def began(host, attempt, cancel=None, limit=None, seq=seq, nbytes=n):
-                    if cancel is not None:
-                        inflight.begin(seq, host, cancel, nbytes, limit)
+                def began(hs, attempt, seq=seq, nbytes=n):
                     if VERBOSE:
-                        slice_begin(seq, host, attempt, nbytes)
+                        slice_begin(seq, hs, attempt, nbytes)
+
+                def hedged(hs, seq=seq):
+                    if VERBOSE:
+                        slice_hosts(seq, hs)
 
                 def waited(elapsed, seq=seq):
                     if VERBOSE:
                         slice_wait(seq, elapsed)
 
-                hooks = {"on_attempt": began, "on_wait": waited}
+                hooks = {"inflight": inflight, "on_round": began, "on_hedge": hedged, "on_wait": waited}
                 try:
-                    if smart_mode:
+                    if sel is not None and self.smart_active:
+                        ensure_learned()
                         host, role = sel.assign()
+                        start_hosts = None
                         try:
+                            if role == "probe" and self.race_width > 1 and self.netmon.is_slow():
+                                # 总速度偏低: 这个测速分片同时在多条线路 (含 c10 c9 c8 ...) 上竞速测速, 先传完的赢
+                                start_hosts = sel.assign_race(self.race_width, host)
+
                             def report(h, nbytes, elapsed, ok, attempt, down=True, role=role):
                                 sel.record(h, nbytes, elapsed, ok, role if attempt == 0 else "retry", down)
-                            md5 = self.upload_slice(remote, upload_id, seq, src, progress_one, sel.order(host),
-                                                    lambda: sel.order(None), report, True,
-                                                    lg=lg, on_retry=on_retry, total=total_slices,
-                                                    tag="测速" if role == "probe" else "主线路", **hooks)
+                            md5 = self.upload_slice(
+                                remote, upload_id, seq, src, progress_one, sel.order(host),
+                                hosts_cb=lambda: sel.order(None), report=report,
+                                lg=lg, on_retry=on_retry, total=total_slices,
+                                tag="测速" if role == "probe" else "主线路",
+                                on_partial=lambda h, sent, el: sel.note_live(h, sent / max(el, 1e-3)),
+                                start_hosts=start_hosts, **hooks)
                         finally:
-                            sel.release(role)
+                            sel.release(role, start_hosts or [host])
                     else:
                         md5 = self.upload_slice(remote, upload_id, seq, src, progress_one, pick_host(seq),
-                                                lambda: pick_host(seq, True),
+                                                hosts_cb=lambda: pick_host(seq, True),
                                                 lg=lg, on_retry=on_retry, total=total_slices, **hooks)
                 except Exception as e:
                     if err[0] is None:
@@ -1524,7 +2173,7 @@ class Client:
                         stop.set()
                     return
                 finally:
-                    inflight.end(seq)
+                    G_ACTIVE.add(-1)
                     if VERBOSE:
                         slice_end(seq)
                     with st_lock:
@@ -1572,10 +2221,12 @@ class Client:
                         avg = meter.total / max(now - start, 1e-3)
                         remain = size - sent
                         eta = fmt_elapsed(remain / spd) if spd > 1024 else "--"
-                        log(fid, "↑ %s/%s (%.1f%%) 实时 %s/s 平均 %s/s 活跃 %d 片 完成 %d/%d 重试 %d 次 用时 %s ETA %s" % (
+                        cap_txt = (" 网速上限 %s/s%s" % (convert_size(self.netmon.cap, 2), " 偏低" if self.netmon.is_slow() else "")
+                                   ) if self.netmon.cap > 0 else ""
+                        log(fid, "↑ %s/%s (%.1f%%) 实时 %s/s 平均 %s/s 活跃 %d 片 完成 %d/%d 重试 %d 次 用时 %s ETA %s%s" % (
                             convert_size(sent, 2), convert_size(size, 2), sent * 100.0 / size if size else 100.0,
                             convert_size(spd, 2), convert_size(avg, 2), act, dn, len(need), rt,
-                            fmt_elapsed(now - start), eta))
+                            fmt_elapsed(now - start), eta, cap_txt))
                 else:
                     sent = min(size, pre_done + max(meter.total, 0))
                     sys.stdout.write("\r[%s] ↑ %s/%s %s/s in %s ............" % (
@@ -1593,27 +2244,10 @@ class Client:
         if VERBOSE or not QUIET:
             t.start()
 
-        def learn_hosts():
-            if sel:
-                try:
-                    hs = self.locate_upload(remote, upload_id)
-                    sel.add_hosts(hs)
-                    vlog(fid, "locateupload 返回线路: %s" % ", ".join(short_host(h) for h in hs))
-                except Exception as e:
-                    vlog(fid, "locateupload 失败: %s" % err_text(e))
-
-        # 没指定线路: 一开始就智能择优; 指定了线路: 先走指定线路, 整体失败才启用智能择优
-        smart_first = sel is not None and not self.user_line
-        if smart_first:
-            learn_hosts()
-        err = run_phase(need, smart_first)
-        if err and sel is not None and self.user_line:
-            left = [x for x in need if x not in done_seqs]
-            print("\n[%s] 指定线路 %s 整体上传失败 (%s), 不判失败, 启用智能择优线路继续上传剩余 %d 个分片" % (
-                fid, short_host(self.line_host), err, len(left)))
-            sel.fallback_from(self.line_host)
-            learn_hosts()
-            err = run_phase(left, True)
+        # 没指定线路: 智能择优一开始就开; 指定了线路 (可多个): 先随机用指定线路, 连续慢/连续重试太多才启用智能择优
+        if sel is not None and self.smart_active:
+            ensure_learned()
+        err = run_phase(need)
 
         pstop.set()
         elapsed = time.time() - start
@@ -2112,11 +2746,14 @@ def main():
     p.add_argument("-norapid", "--norapid", action="store_true")
     p.add_argument("-md5", "--md5", type=bool_arg, default=True)
     p.add_argument("-rotatehost", "--rotatehost", action="store_true")
-    p.add_argument("-host", "--host", default="", help="指定上传线路, 如 c2 / c4 / d 或完整域名; 指定后整体上传失败才启用智能择优")
+    p.add_argument("-host", "--host", default="",
+                   help="指定上传线路, 可多个用逗号分隔, 如 c2 / c2,c10,d 或完整域名; 多个时每个分片随机选一条。"
+                        "智能择优待命, 连续 -smart-slow-secs 秒比网速上限慢 -slow-drop, 或所有分片连续重试超过 -smart-retries 次才启用")
     p.add_argument("-smart", "--smart", type=bool_arg, default=True, help="智能择优线路 (默认开启, -smart=false 关闭; 开了 -rotatehost 时不生效)")
     p.add_argument("-nosmart", "--nosmart", action="store_true", help="同 -smart=false")
-    p.add_argument("-prefer", "--prefer", default=DEFAULT_PREFER, help="智能择优时优先测试的线路, 逗号分隔, 默认 c2,c5,d; 留空则不优先")
-    p.add_argument("-probes", "--probes", type=int, default=0, help="同时测速的分片数, 默认自动 (按 -parallel/4, 限制 1~5)")
+    p.add_argument("-prefer", "--prefer", default=DEFAULT_PREFER, help="智能择优时优先测试的线路, 逗号分隔, 默认 %s; 留空则不优先" % DEFAULT_PREFER)
+    p.add_argument("-probes", "--probes", type=int, default=0,
+                   help="同时测速的分片数, 默认智能: 至少 %d 个 (并发分片多时按 1/4, 总速度偏低时按 1/2); 指定数字则固定" % MIN_PROBES)
     p.add_argument("-timeout", "--timeout", type=float, default=60.0, help="每次分片尝试的时限, 默认 60 秒。到点无论快慢都中断本次尝试 (算一次 '太慢', 不冷却线路)。0 表示关闭")
     p.add_argument("-norefresh", "--norefresh", action="store_true", help="只用 config 里的 access_token, 绝不刷新 (过期直接报错); 此时不要求 client_id/secret/refresh_token")
     p.add_argument("-switch-conn", "--switch-conn", dest="switch_conn", type=int, default=CONN_SWITCH,
@@ -2124,7 +2761,7 @@ def main():
     p.add_argument("-switch-slow", "--switch-slow", dest="switch_slow", type=int, default=SLOW_SWITCH,
                    help="分片连续这么多次上传太慢 (超时限没传完) 就换线路, 默认 %d" % SLOW_SWITCH)
     p.add_argument("-line-top", "--line-top", dest="line_top", type=int, default=LADDER_TOP,
-                   help="换线路阶梯的起点, 默认 %d, 即 c%d -> c%d -> ... -> c1" % (LADDER_TOP, LADDER_TOP, LADDER_TOP - 1))
+                   help="换线路阶梯的起点, 默认 %d, 即 c%d -> c%d -> ... -> c2 -> c -> d (没有 c1)" % (LADDER_TOP, LADDER_TOP, LADDER_TOP - 1))
     p.add_argument("-nodata-timeout", "--nodata-timeout", dest="nodata_timeout", type=float, default=NODATA_TIMEOUT,
                    help="分片发送中连续这么多秒没有任何新数据 (含连接/握手阶段) 就立刻中断本次尝试并按 '完全连不上' 计数 (计入换线和线路冷却), 默认 %d 秒, 0 关闭" % NODATA_TIMEOUT)
     p.add_argument("-cooldown", "--cooldown", type=float, default=HOST_COOLDOWN,
@@ -2133,6 +2770,24 @@ def main():
                    help="同一条线路 (所有分片合计) 连续这么多次完全连不上就进入冷却, 默认 %d" % COOL_FAILS)
     p.add_argument("-apifallback", "--apifallback", type=bool_arg, default=True,
                    help="普通接口 (列目录/precreate/create 等) 连不上时是否按 c10 -> c9 ... 换线路, 默认开启, -apifallback=false 关闭")
+
+    g0 = p.add_argument_group("网速上限探测 / 并发重试")
+    g0.add_argument("-cap-after", "--cap-after", "-cap-interval", "--cap-interval", dest="cap_after", type=float, default=CAP_AFTER,
+                    help="上传开始这么多秒后启动网速上限探测, 默认 %d (3 分钟); 启动后每秒查过去连续 -cap-window 秒的速度中位数, 记录最高值" % CAP_AFTER)
+    g0.add_argument("-cap-window", "--cap-window", dest="cap_window", type=int, default=CAP_WINDOW,
+                    help="网速上限取 '连续多少秒的速度中位数' 的最高值, 默认 %d 秒 (瞬时尖峰不算, 只认稳定后的高速度)" % CAP_WINDOW)
+    g0.add_argument("-cap-keep", "--cap-keep", dest="cap_keep", type=int, default=0,
+                    help="网速上限只取最近 N 分钟内的最高值, 默认 0 = 历史最高")
+    g0.add_argument("-slow-drop", "--slow-drop", dest="slow_drop", type=float, default=SLOW_DROP,
+                    help="总速度比网速上限慢多少算偏低 (0~1 的小数), 默认 0.3333 即慢 1/3 (低于上限的 2/3)")
+    g0.add_argument("-race", "--race", type=int, default=RACE_WIDTH,
+                    help="同一个分片最多同时走几条线路 (重试时 / 总速度偏低时的并发重试 / 智能择优并发测速), 默认 %d, 1 = 关闭并发" % RACE_WIDTH)
+    g0.add_argument("-hedge-after", "--hedge-after", dest="hedge_after", type=float, default=HEDGE_AFTER,
+                    help="总速度偏低时, 一个分片传了这么多秒还没传完且比应有速度慢, 才追加并发线路, 默认 %d 秒" % HEDGE_AFTER)
+    g0.add_argument("-smart-slow-secs", "--smart-slow-secs", dest="smart_slow_secs", type=int, default=SMART_SLOW_SECS,
+                    help="连续这么多秒总速度偏低就启用智能择优 (指定 -host 时), 默认 %d" % SMART_SLOW_SECS)
+    g0.add_argument("-smart-retries", "--smart-retries", dest="smart_retries", type=int, default=SMART_RETRIES,
+                    help="所有分片连续重试总数超过这个数就启用智能择优 (指定 -host 时; 期间有分片上传成功就从 0 重数), 默认 %d" % SMART_RETRIES)
 
     g = p.add_argument_group("文件过滤 (rclone 风格)")
     p.set_defaults(rules=[])
@@ -2177,6 +2832,18 @@ def main():
     if args.switch_conn < 1 or args.switch_slow < 1 or args.line_top < 1:
         print("-switch-conn / -switch-slow / -line-top 必须 >= 1", file=sys.stderr)
         return 2
+    if args.race < 1 or args.hedge_after <= 0:
+        print("-race 必须 >= 1, -hedge-after 必须 > 0", file=sys.stderr)
+        return 2
+    if args.cap_after <= 0 or args.cap_window < 3 or args.cap_keep < 0:
+        print("-cap-after 必须 > 0, -cap-window 必须 >= 3, -cap-keep 必须 >= 0", file=sys.stderr)
+        return 2
+    if not (0 < args.slow_drop < 1):
+        print("-slow-drop 必须在 0 和 1 之间 (例如 0.3333 表示慢 1/3)", file=sys.stderr)
+        return 2
+    if args.smart_slow_secs < 1 or args.smart_retries < 1:
+        print("-smart-slow-secs / -smart-retries 必须 >= 1", file=sys.stderr)
+        return 2
 
     now = time.time()
     try:
@@ -2192,10 +2859,13 @@ def main():
 
     if VERBOSE:
         print("[v] 详细模式已开启; 参数: parallel=%d transfers=%d policy=%s timeout=%s norapid=%s md5=%s rotatehost=%s host=%s "
-              "smart=%s prefer=%s probes=%d norefresh=%s switch-conn=%d switch-slow=%d line-top=%d apifallback=%s nodata-timeout=%s" % (
+              "smart=%s prefer=%s probes=%d norefresh=%s switch-conn=%d switch-slow=%d line-top=%d apifallback=%s nodata-timeout=%s "
+              "race=%d hedge-after=%s cap-after=%s cap-window=%d cap-keep=%d slow-drop=%.4f smart-slow-secs=%d smart-retries=%d" % (
                   args.parallel, args.transfers, args.policy, args.timeout, args.norapid, args.md5, args.rotatehost,
                   args.host or "-", args.smart and not args.nosmart, args.prefer or "-", args.probes, args.norefresh,
-                  args.switch_conn, args.switch_slow, args.line_top, args.apifallback, args.nodata_timeout))
+                  args.switch_conn, args.switch_slow, args.line_top, args.apifallback, args.nodata_timeout,
+                  args.race, args.hedge_after, args.cap_after, args.cap_window, args.cap_keep, args.slow_drop,
+                  args.smart_slow_secs, args.smart_retries))
         if filt.rules:
             print("[v] 过滤规则 (按顺序): %s" % " | ".join(r.text() for r in filt.rules))
 
@@ -2237,29 +2907,47 @@ def main():
 
     if args.host and args.rotatehost:
         print("-host 与 -rotatehost 同时指定, 忽略 -host")
+    transfers = min(args.transfers, len(picked))
     client = Client(args.config, args.parallel, args.rotatehost, args.norefresh, args.timeout,
                     args.host, args.smart and not args.nosmart, args.prefer, args.probes,
                     args.switch_conn, args.switch_slow, args.line_top, args.apifallback, args.nodata_timeout,
-                    args.cooldown, args.cool_fails)
+                    args.cooldown, args.cool_fails,
+                    transfers=transfers, race_width=args.race, hedge_after=args.hedge_after,
+                    smart_retries=args.smart_retries, cap_after=args.cap_after, cap_window=args.cap_window,
+                    slow_drop=args.slow_drop, smart_slow_secs=args.smart_slow_secs, cap_keep=args.cap_keep)
     print("[0] 线路冷却: %s" % (
         "同一条线路连续 %d 次完全连不上 (无数据/握手失败) 冷却 %d 秒 (所有模式生效; 速度低造成的失败不冷却)" % (
             client.health.fails, int(client.health.cooldown))
         if client.health.cooldown > 0 else "关闭"))
-    print("[0] 线路阶梯: 连续 %d 次连不上%s就换 c%d -> c%d -> ... -> c1%s; 普通接口阶梯切换: %s" % (
+    print("[0] 线路阶梯: 连续 %d 次连不上%s就换 c%d -> c%d -> ... -> c2 -> c -> d%s; 普通接口阶梯切换: %s" % (
         client.conn_switch,
         "或分片连续 %d 次太慢" % client.slow_switch if not client.rotate_host else "",
         client.ladder_top, max(1, client.ladder_top - 1),
         " (-rotatehost 时分片保持逐次轮换)" if client.rotate_host else "",
         "开启" if client.api_fallback else "关闭"))
+    print("[0] 网速上限探测: 上传 %d 秒后启动, 之后每秒查过去连续 %d 秒速度中位数 (不取瞬时尖峰), 记录最高值%s; 总速度比上限慢 %d%% 以上视为偏低" % (
+        int(client.netmon.after), client.netmon.window,
+        " (只看最近 %d 分钟)" % client.netmon.keep if client.netmon.keep else " (历史最高)",
+        int(round(client.netmon.drop * 100))))
+    if client.race_width > 1:
+        print("[0] 并发重试: 同一分片最多 %d 条线路并发 (重试时当前线路 + c%d c%d ...; 总速度偏低时慢分片 %ds 后追加线路, 追加总数上限 %d); 先传完的赢, 其余取消" % (
+            client.race_width, client.ladder_top, max(1, client.ladder_top - 1), int(client.hedge_after), client.hedge_limit))
+    else:
+        print("[0] 并发重试: 关闭 (-race 1)")
     if client.selector:
-        print("[0] 智能择优线路: 开启, 同时测速 %d 个分片, 优先测试 %s, 候选 %s%s" % (
-            client.selector.slots, args.prefer or "无",
-            ", ".join(short_host(h) for h in client.selector.hints),
-            ", 指定线路 %s 整体失败才启用" % short_host(client.line_host) if client.user_line else ""))
+        if client.user_line:
+            print("[0] 指定线路: %s (每个分片随机选一条); 智能择优待命, 满足任一条件才启用: 连续 %d 秒总速度比网速上限慢 %d%% 以上, 或所有分片连续重试超过 %d 次" % (
+                ",".join(short_host(h) for h in client.user_lines), client.netmon.slow_secs,
+                int(round(client.netmon.drop * 100)), client.smart_retries))
+        else:
+            print("[0] 智能择优线路: 开启, 同时测速分片数智能 (至少 %d 个, 当前 %d), 优先测试 %s, 候选 %s; 总速度偏低时 c%d -> c2 -> c -> d 全部加入并发测速" % (
+                MIN_PROBES, client.selector.slots, args.prefer or "无",
+                ", ".join(short_host(h) for h in client.selector.hints), client.ladder_top))
     elif args.rotatehost:
         print("[0] 智能择优线路: 关闭 (已启用 -rotatehost)")
     else:
-        print("[0] 智能择优线路: 关闭%s" % (", 指定线路 %s" % short_host(client.line_host) if client.user_line else ""))
+        print("[0] 智能择优线路: 关闭%s" % (
+            ", 指定线路 %s (每个分片随机选一条)" % ",".join(short_host(h) for h in client.user_lines) if client.user_line else ""))
     try:
         name, uk = client.whoami()
         print("[0] 当前账号: %s (uk=%s)%s" % (name, uk, ", -norefresh: 不会刷新 token" if args.norefresh else ""))
@@ -2268,10 +2956,10 @@ def main():
         return 1
     except Exception as e:
         print("[0] 获取当前账号信息失败: %s" % e, file=sys.stderr)
-    transfers = min(args.transfers, len(picked))
     QUIET = transfers > 1
     print()
     print("[0] 提示: 共 %d 个文件, 单个文件最大并发量为: %d, 最大同时上传文件数为: %d" % (len(picked), client.parallel, transfers))
+    client.start_monitor()
 
     ok_ids, skip_ids, bad_ids = set(), set(), set()
     total = 0
@@ -2310,9 +2998,11 @@ def main():
                 continue
             now = time.time()
             avg = max(G_METER.total, 0) / max(now - started, 1e-3)
-            print("[进度] 已完成 %d/%d 个文件, 已上传 %s / %s, 实时 %s/s, 平均 %s/s, 用时 %s" % (
+            cap = client.netmon.cap
+            print("[进度] 已完成 %d/%d 个文件, 已上传 %s / %s, 实时 %s/s, 平均 %s/s, 用时 %s%s" % (
                 finished[0], len(picked), convert_size(max(G_METER.total, 0), 2), convert_size(plan_bytes, 2),
-                convert_size(spd, 2), convert_size(avg, 2), fmt_elapsed(now - started)))
+                convert_size(spd, 2), convert_size(avg, 2), fmt_elapsed(now - started),
+                (", 网速上限 %s/s%s" % (convert_size(cap, 2), " (偏低)" if client.netmon.is_slow() else "")) if cap > 0 else ""))
 
     if QUIET and not VERBOSE:
         threading.Thread(target=global_progress, daemon=True).start()
@@ -2329,11 +3019,13 @@ def main():
             checks.append((fid, remote, size))
             (skip_ids if status == "skip" else ok_ids).add(fid)
     stop_progress.set()
+    client.stop_monitor()
     checks.sort(key=lambda x: int(x[0]))
 
     if client.selector:
         for line in client.selector.summary():
             print("[smart] " + line)
+    print("[cap] " + client.netmon.summary())
     elapsed = time.time() - started
     print("\n上传结束, 时间: %s, 总大小: %s, 平均速度: %s/s" % (
         fmt_elapsed(elapsed), convert_size(total), convert_size(total / max(elapsed, 1e-3), 2)))
