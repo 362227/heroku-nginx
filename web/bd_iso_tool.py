@@ -724,8 +724,8 @@ def make_thumbs(ffmpeg, pre, url, duration, n, width, outdir, tonemap, dvd=False
 
     # 时间轴截图: 最多 3 个线程各打开一份解码器并复用 (并发还在).
     # preroll_box[0] 可在加强截图里加大: 单调画面不够时只重截那些时间点.
-    # preroll<=0: 退到目标前的关键帧, 至少再解 15 帧(避开坏关键帧), 然后取到目标时间.
-    # preroll>0 : 退到目标前 N 秒, 同样至少跳过关键帧后 15 帧, 再解到目标时间.
+    # preroll<=0: 和 pyvideothumbnailer 一样, 退到目标前的关键帧, 解到目标时间取那一帧.
+    # preroll>0 : 同样取到目标时间, 只是从目标再往前 N 秒的关键帧开始解.
     # 没装 PyAV / subfile / concat / HDR 时退回逐张 ffmpeg.
     preroll_box = [float(preroll or 0)]
     _av_slots = [{"container": None, "stream": None, "lock": threading.Lock()} for _ in range(3)]
@@ -774,12 +774,11 @@ def make_thumbs(ffmpeg, pre, url, duration, n, width, outdir, tonemap, dvd=False
         abs_t = float(t) + float(t_offset)
         if float(preroll_box[0] or 0) <= 0:
             ts = f"{abs_t:.3f}"
-            # 不能加 -copyts 再按绝对时间 select: 时间对不上时 ffmpeg 会从片头一直解码
-            # (2160p50 HDR 十几秒就超过超时). 只跳到目标前的关键帧, 丢掉紧跟着的 15 帧.
+            # 和 pyvideothumbnailer 一样: -ss 落在目标前的关键帧, 再解码到目标时间取那一帧.
+            # 不要 select=gte(n,15), 那会停在开放 GOP 还没补好的画面上.
             cmd += ["-probesize", "5M", "-analyzeduration", "5M",
                     "-ss", ts, "-i", url, "-map", "0:v:0",
-                    "-vf", "select='gte(n\\,15)',setpts=PTS-STARTPTS," + vf,
-                    "-frames:v", "1", "-q:v", "2", "-update", "1", str(out)]
+                    "-frames:v", "1", "-vf", vf, "-q:v", "2", "-update", "1", str(out)]
         else:
             roll = min(float(preroll_box[0] or 0), abs_t if abs_t > 0 else float(preroll_box[0] or 0))
             cmd += ["-probesize", "100M", "-analyzeduration", "100M",
@@ -804,10 +803,6 @@ def make_thumbs(ffmpeg, pre, url, duration, n, width, outdir, tonemap, dvd=False
                     import av
                     container = av.open(str(url))
                     stream = container.streams.video[0]
-                    try:
-                        stream.thread_type = "AUTO"
-                    except Exception:
-                        pass
                     slot["container"] = container
                     slot["stream"] = stream
                     with _av_meta["lock"]:
@@ -816,9 +811,9 @@ def make_thumbs(ffmpeg, pre, url, duration, n, width, outdir, tonemap, dvd=False
                             _av_meta["said"] = True
                             prn = float(preroll_box[0] or 0)
                             if prn <= 0:
-                                print("  截图: 3 线程各开一份解码器并复用, 关键帧后再跳过 15 帧取到目标时间")
+                                print("  截图: 3 线程各开一份解码器并复用, 从关键帧解到目标时间")
                             else:
-                                print(f"  截图: 3 线程各开一份解码器并复用, 预解码 {prn:g} 秒, 且至少跳过关键帧后 15 帧")
+                                print(f"  截图: 3 线程各开一份解码器并复用, 提前 {prn:g} 秒开始解, 取到目标时间")
                 except Exception as e:
                     _drop_slot(slot)
                     with _av_meta["lock"]:
@@ -828,34 +823,31 @@ def make_thumbs(ffmpeg, pre, url, duration, n, width, outdir, tonemap, dvd=False
                     return None
             container = slot["container"]
             stream = slot["stream"]
-            tb = float(stream.time_base or 0)
-            if tb <= 0:
+            tb = stream.time_base
+            if not tb:
                 return None
             abs_t = max(0.0, float(t) + float(t_offset))
             pr = float(preroll_box[0] or 0)
             seek_sec = max(0.0, abs_t - pr) if pr > 0 else abs_t
             start = int(stream.start_time or 0)
-            target = int(round(abs_t / tb)) + start
-            seek_ts = int(round(seek_sec / tb)) + start
+            # 与 pyvideothumbnailer 相同: 时间换算用流的 time_base, 再加 start_time
+            target = int(abs_t / tb) + start
+            seek_ts = int(seek_sec / tb) + start
             try:
-                container.seek(seek_ts, stream=stream, backward=True, any_frame=False)
+                container.seek(seek_ts, stream=stream)
             except Exception as e:
                 _drop_slot(slot)
                 return False, f"seek 失败: {e}"
             got = None
-            last = None
             seen = 0
-            skip_n = 15   # 关键帧本身(和紧跟着的几帧)在开放 GOP 上可能是马赛克, 至少解过这几帧再取
             limit = int((max(pr, 0) + 20) * 60)
             try:
                 for packet in container.demux(stream):
                     for frame in packet.decode():
                         seen += 1
-                        if frame.pts is not None:
-                            last = frame
-                            if seen >= skip_n and frame.pts >= target:
-                                got = frame
-                                break
+                        if frame.pts is not None and frame.pts >= target:
+                            got = frame
+                            break
                         if seen >= limit:
                             break
                     if got is not None or seen >= limit:
@@ -863,8 +855,6 @@ def make_thumbs(ffmpeg, pre, url, duration, n, width, outdir, tonemap, dvd=False
             except Exception as e:
                 _drop_slot(slot)
                 return False, f"解码失败: {e}"
-            if got is None and last is not None and last.pts is not None and last.pts >= target:
-                got = last   # 片尾不够 15 帧时, 用已经过了目标时间的最后一帧
             if got is None:
                 return False, "没有解到目标时间的帧"
             try:
