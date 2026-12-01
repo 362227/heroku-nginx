@@ -3467,6 +3467,7 @@ def _process_iso_one(iso, cfg):
     pre, url, cleanup, rng, css_enc = [], None, None, None, False
     t_offset = 0.0
     header = ""
+    did_rename = False
 
     def run_brief(lang_mj=None, dur=None, cc_mj=None, pid_langs=None):
         nonlocal brief, full, probe
@@ -3682,6 +3683,8 @@ def _process_iso_one(iso, cfg):
             if shot_stats.get("warn"):
                 res["warn"] = shot_stats["warn"]
         # ---- fix rename: 纠正原文件名里的分辨率/编码 (单标题时在这里做; 多标题时把规格带回, 由 process_iso 统一做)
+        # 截图失败也会走到下面的 finally, 照样纠正文件名
+        did_rename = True
         if c.get("fix_rename", True) and not preview:
             spec = _fix_extract_spec(probe, mj)
             if spec[0] or spec[1]:
@@ -3690,6 +3693,15 @@ def _process_iso_one(iso, cfg):
                     apply_fix_rename(iso, probe, mj, c, spec=spec)
         return res
     finally:
+        if not did_rename and c.get("fix_rename", True) and not preview:
+            try:
+                spec = _fix_extract_spec(probe, mj)
+                if spec[0] or spec[1]:
+                    res["fix_spec"] = spec
+                    if c.get("_idx") is None:
+                        apply_fix_rename(iso, probe, mj, c, spec=spec)
+            except Exception:
+                pass
         if cleanup:
             shutil.rmtree(cleanup, ignore_errors=True)
 
@@ -4129,7 +4141,7 @@ def cli(argv):
     fg.add_argument("--max-age", help="只处理比这个更新的 (修改时间)")
     fg.add_argument("--case-sensitive", action="store_true", help="规则区分大小写 (默认不区分, Windows 文件名本来就不分)")
     fg.add_argument("--dry-run", action="store_true", help="只列出哪些会处理 / 哪些被排除 (及原因), 不实际处理")
-    ap.add_argument("--max", type=int, metavar="N", help="最多处理 N 个 (展开通配符/目录之后, 按顺序取前 N 个)")
+    ap.add_argument("--max", type=int, metavar="N", help="最多给前 N 个做截图. 后面的 ISO/光盘文件夹仍会出 MediaInfo 并纠正文件名, 不截图")
     ap.add_argument("--disc-folder", choices=["ask", "yes", "no"], default="ask",
                     help="遇到解压出来的 DVD/蓝光文件夹: ask 询问 y/a/n (默认) / yes 都按整盘 / no 都当普通文件夹")
     ap.add_argument("--sheet-suffix", help='联系表文件名后缀, 默认 "_sheet"; 写 "" (空) = 不加后缀, 如 xxx.mkv.jpg')
@@ -4286,24 +4298,32 @@ def cli(argv):
             (kept if ok else excluded).append(f if ok else (f, why))
         files = kept
         print(f"过滤: 保留 {len(files)} 个, 排除 {len(excluded)} 个")
+    shot_files, mi_only = files, []
     if a.max and a.max > 0 and len(files) > a.max:
-        print(f"共 {len(files)} 个, 只处理前 {a.max} 个 (--max)")
-        files = files[:a.max]
+        shot_files = files[:a.max]
+        mi_only = [f for f in files[a.max:] if media_kind(f) in ("iso", "bdfolder", "dvdfolder")]
+        print(f"共 {len(files)} 个, 截图只处理前 {a.max} 个 (--max); "
+              f"其余 {len(mi_only)} 个光盘只出 MediaInfo 并纠正文件名")
     if a.dry_run:
-        for f in files:
+        for f in shot_files:
             print("+", f)
+        for f in mi_only:
+            print("+", f, "(只 MediaInfo / 纠正文件名)")
         for f, why in excluded:
             print("-", f, f"({why})")
-        print(f"[dry-run] 会处理 {len(files)} 个, 排除 {len(excluded)} 个, 未实际处理")
+        print(f"[dry-run] 截图 {len(shot_files)} 个, 只出信息 {len(mi_only)} 个, 排除 {len(excluded)} 个, 未实际处理")
         return 0
-    if not files:
+    if not shot_files and not mi_only:
         print("没有可处理的文件 (目录是否需要 -r? 扩展名可用 --ext 追加; 或者都被过滤规则排除了)")
         return 1
+    jobs = [(f, False) for f in shot_files] + [(f, True) for f in mi_only]
     fails = 0
-    for i, f in enumerate(files, 1):
-        print(f"\n===== [{i}/{len(files)}] {Path(f).name} =====")
+    for i, (f, info_only) in enumerate(jobs, 1):
+        note = "  (只 MediaInfo / 纠正文件名)" if info_only else ""
+        print(f"\n===== [{i}/{len(jobs)}] {Path(f).name}{note} =====")
         try:
-            r = process_iso(f, cfg)
+            c = {**cfg, "make_sheet": False} if info_only else cfg
+            r = process_iso(f, c)
             if a.print_mediainfo and r["report"]:
                 print("\n" + r["report"] + "\n")
         except Exception as e:
@@ -4311,7 +4331,7 @@ def cli(argv):
             print("失败:", e)
             if cfg["debug"]:
                 traceback.print_exc()
-    print(f"\n完成: {len(files) - fails} 成功, {fails} 失败")
+    print(f"\n完成: {len(jobs) - fails} 成功, {fails} 失败")
     return 1 if fails else 0
 
 
