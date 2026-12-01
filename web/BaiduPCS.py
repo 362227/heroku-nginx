@@ -82,6 +82,16 @@
 #   智能择优自己的线路冷却 (LineSelector) 也是同样的标准: 只有 "完全连不上" 连续 -cool-fails 次才冷却, 速度低只影响测速排名, 不冷却。
 #   并发竞速时被取消的线路 (别的线路先传完了) 不算失败, 不计入任何计数。
 #
+# 速度很低时自动调小并发 (新): 即使 -parallel 设成 20, 网速上限很低 / 过去 10 分钟的上传速度中位数很低, 导致分片要传很久很久时, 会强制调小:
+#   并发上限 = min(网速上限, 过去 10 分钟上传速度中位数) x 目标耗时 (-slice-time, 默认 120 秒) / 分片大小, 最少 -parallel-min (默认 2)。
+#   速度低到连最少并发也达不到目标耗时时, 目标耗时自动调大 (最大 -slice-time-max, 默认 900 秒); 900 秒也传不完才把并发降到 1。
+#   例: 家里网速只有 50KB/s、4MB 分片 -> 并发 2 (每片 25KB/s, 要 168 秒, 目标自动从 120 调到 168 秒); 5KB/s -> 并发 1。
+#   例: 总速度 100KB/s、4MB 分片 -> 并发上限 2 (20 个并发的话每片只有 5KB/s, 要 800 多秒才传完, 一断就全白传)。
+#   并发上限是所有文件合计的总并发 (-parallel x -transfers 是最大值); 已经在传的分片不会被打断, 只是不再领新分片。
+#   每 10 秒评估一次, 降得快 (每次最多减半, 20 -> 10 -> 5 -> ...), 升得慢 (速度恢复后每 30 秒加 25%, 直到 -parallel 设定的最大值)。
+#   保护: 降并发后 60 秒, 如果总速度跟着掉了 40% 以上 (说明是单连接限速, 不是带宽瓶颈, 并发多反而更快), 就恢复原并发, 10 分钟内不再强制调小。
+#   -noautoparallel 可以关闭。
+#
 # 分片时限自动调大 (新, 速度低时必须调大, 否则永远传不完):
 #   -timeout (默认 60 秒) 只是 "最低时限"。有了速度估计 (上传 5 秒后, 取最近 60 秒总速度的中位数) 以后, 每个分片的时限变成
 #       max(-timeout, 分片大小 / 每片速度 x 3 + 10 秒)      每片速度 = 总速度 / 正在上传的分片数
@@ -168,6 +178,10 @@ SLOW_DROP = 1.0 / 3  # 总速度比网速上限慢这么多 (1/3) 就算偏低
 SMART_SLOW_SECS = 200  # 连续这么多秒偏低 -> 启用智能择优
 SMART_RETRIES = 30  # 所有分片连续重试总数超过这个数 -> 启用智能择优
 RACE_WIDTH = 3  # 同一个分片最多同时走几条线路 (重试 / 总速度偏低时的并发重试 / 并发测速)
+PAR_MIN = 2  # 自动调小并发时的最少并发数
+PAR_SLICE_TIME_MAX = 900  # 速度太低时目标耗时会自动调大, 最大到这么多秒
+PAR_SLICE_TIME = 120  # 目标: 每个分片 120 秒内传完; 速度低到超过这个时间, 就强制调小并发
+PAR_WINDOW = 600  # 看过去多少秒 (10 分钟) 的上传速度中位数来决定并发
 TIMEOUT_FACTOR = 3.0  # 速度低时, 分片时限 = 分片大小 / 每片速度 x 这个倍数 + TIMEOUT_EXTRA (-timeout 只是最低值)
 TIMEOUT_EXTRA = 10  # 分片时限额外加的秒数 (握手 / 服务器处理)
 NODATA_CHUNK = 32 * KB  # 速度低时, 无数据判定至少要等 3 x (这么大的一块数据发完所需时间)
@@ -415,6 +429,7 @@ class NetMonitor:
         self.logged_t = 0.0
         self.samples = collections.deque()  # (时间, 当秒速度)
         self.act_samples = collections.deque()  # 有分片在上传的那些秒的 (时间, 速度), 用来估计当前总速度
+        self.act_keep = PAR_WINDOW + 60  # 保留多少秒
         now = time.time()
         self.t_start = now
         self.last_t = now
@@ -449,6 +464,15 @@ class NetMonitor:
         if len(vals) < 5:
             return 0.0
         return statistics.median(vals)
+
+    def med_speed(self, window, now=None):
+        """最近 window 秒里有分片在上传的那些秒的速度中位数。返回 (中位数, 样本数)。"""
+        now = now or time.time()
+        with self.lock:
+            vals = [sp for t, sp in self.act_samples if t > now - window]
+        if not vals:
+            return 0.0, 0
+        return statistics.median(vals), len(vals)
 
     def threshold(self):
         return self.cap * (1.0 - self.drop)
@@ -488,7 +512,7 @@ class NetMonitor:
                 self.samples.popleft()
             if active > 0:
                 self.act_samples.append((now, speed))
-            while self.act_samples and self.act_samples[0][0] < now - 90:
+            while self.act_samples and self.act_samples[0][0] < now - self.act_keep:
                 self.act_samples.popleft()
             recent = [s for t, s in self.samples if t > now - self.window]
             med = statistics.median(recent) if len(recent) >= max(3, int(self.window * 0.8)) else None
@@ -547,6 +571,139 @@ class NetMonitor:
             return "网速上限 %s/s (逐步刷新记录: %s)" % (
                 convert_size(self.cap, 2),
                 ", ".join("%s@%s" % (convert_size(c, 1) + "/s", fmt_elapsed(t)) for t, c in self.history[-8:]))
+
+
+class Gate:
+    """总并发闸门: 每个分片开始前先拿一个名额, 名额数 (limit) 可以随时调小/调大。
+    调小时已经在传的分片不受影响, 只是新分片要排队等名额。"""
+
+    def __init__(self, limit):
+        self.cv = threading.Condition()
+        self.limit = max(1, int(limit))
+        self.max = self.limit
+        self.active = 0
+
+    def acquire(self, stop=None):
+        with self.cv:
+            while self.active >= self.limit:
+                if stop is not None and stop.is_set():
+                    return False
+                self.cv.wait(1.0)
+            self.active += 1
+            return True
+
+    def release(self):
+        with self.cv:
+            self.active = max(0, self.active - 1)
+            self.cv.notify_all()
+
+    def set_limit(self, n):
+        with self.cv:
+            self.limit = max(1, min(self.max, int(n)))
+            self.cv.notify_all()
+
+
+class ParallelGovernor:
+    """速度很低时强制调小并发 (即使 -parallel 设得很大), 速度恢复后逐步加回, 上限是设定的最大并发。
+    依据: S = min(网速上限, 过去 window 秒 (10 分钟) 上传速度中位数); 并发上限 = S x target / 分片大小。
+    也就是让每个分片在 target 秒 (默认 120) 内能传完; 速度低到并发多了每片要传很久很久, 就把并发降下来。
+    每 10 秒评估一次: 降得快 (每次最多减半), 升得慢 (每 30 秒最多加 25%)。
+    保护: 降并发后 60 秒总速度掉了 40% 以上 -> 不是带宽瓶颈 (单连接限速), 恢复原并发并 10 分钟内不再强制调小。"""
+    EVAL_EVERY = 10
+
+    def __init__(self, client, gate, min_limit=PAR_MIN, target=PAR_SLICE_TIME, window=PAR_WINDOW, enabled=True,
+                 target_max=PAR_SLICE_TIME_MAX):
+        self.c = client
+        self.gate = gate
+        self.min_limit = max(1, min(int(min_limit), gate.max))
+        self.target = max(1.0, float(target))
+        self.target_max = max(self.target, float(target_max))  # 速度太低时目标耗时最大调到这么多秒
+        self.window = max(60.0, float(window))
+        self.enabled = bool(enabled)
+        self.last_eval = 0.0
+        self.last_change = 0.0
+        self.hold_until = 0.0
+        self.pending = None
+
+    def plan(self, s, n):
+        """速度 s (B/s)、分片大小 n 下的并发上限。返回 (并发数, 实际目标秒数)。
+        正常: 并发 = s x target / n, 最少 min_limit。
+        速度太低, 连 min_limit 个并发也达不到目标耗时: 目标耗时自动调大 (最大 target_max), 按调大后的目标算。
+        连 target_max 秒也传不完 (min_limit 个并发每片要超过 target_max 秒): 并发降到 1 个才最合适。"""
+        s = max(s, 1e-3)
+        t = self.target
+        lo = self.min_limit
+        if s * t / n < lo:
+            t = min(self.target_max, n * lo / s)
+            t = max(t, self.target)
+            if n * lo / s > self.target_max:
+                lo = 1
+        k = int(s * t / n)
+        return max(lo, min(self.gate.max, k)), t
+
+    def tick(self, now=None):
+        if not self.enabled:
+            return
+        now = now or time.time()
+        if now - self.last_eval < self.EVAL_EVERY:
+            return
+        self.last_eval = now
+        c, nm, gate = self.c, self.c.netmon, self.gate
+        n = c.cur_block
+        if not n or G_ACTIVE.get() == 0:
+            return
+        limit = gate.limit
+
+        # 上一轮降并发有没有用: 总速度跟着掉了很多 -> 单连接限速, 并发多反而更快, 恢复
+        if self.pending and now - self.pending["t"] >= 60:
+            p, self.pending = self.pending, None
+            s1, cnt = nm.med_speed(40, now)
+            if cnt >= 20 and p["s0"] > 0 and s1 < 0.6 * p["s0"] and limit < p["k0"]:
+                gate.set_limit(p["k0"])
+                self.hold_until = now + 600
+                self.last_change = now
+                log("parallel", "降并发后总速度从 %s/s 掉到 %s/s (不是带宽瓶颈, 可能是单连接限速), 并发恢复到 %d, 10 分钟内不再强制调小" % (
+                    convert_size(p["s0"], 2), convert_size(s1, 2), p["k0"]))
+                return
+
+        med, cnt = nm.med_speed(self.window, now)
+        if cnt < 30 or med <= 0:
+            return  # 样本不够 (或完全没速度), 先不动
+        cap = nm.cap
+        s_down = min(cap, med) if cap > 0 else med
+        k_down, t_eff = self.plan(s_down, n)
+
+        if k_down < limit:  # 速度很低: 并发太多, 每片要传很久很久
+            if now < self.hold_until:
+                return
+            new = max(k_down, limit // 2, self.min_limit)  # 每次最多减半
+            if new < limit:
+                if self.pending is None:
+                    s0, _ = nm.med_speed(30, now)
+                    self.pending = {"t": now, "k0": limit, "s0": s0}
+                gate.set_limit(new)
+                self.last_change = now
+                per = s_down / max(1, limit)
+                log("parallel", "速度很低: 过去 %d 秒上传速度中位数 %s/s%s, %s 分片在 %d 并发下每片约 %s/s, 要 %s 才传完 (目标 ≤ %ds%s), 强制调小并发上限 %d -> %d (设定最大 %d)" % (
+                    int(min(self.window, cnt)), convert_size(med, 2),
+                    (" (网速上限 %s/s)" % convert_size(cap, 2)) if cap > 0 else "",
+                    convert_size(n, 2), limit, convert_size(per, 2), fmt_elapsed(n / max(per, 1e-3)),
+                    int(t_eff), "; 速度太低, 目标已自动从 %d 秒调大" % int(self.target) if t_eff > self.target else "",
+                    limit, new, gate.max))
+            return
+
+        # 速度恢复: 慢慢加回, 要求最近 2 分钟的速度也撑得住
+        med2, cnt2 = nm.med_speed(120, now)
+        s_up = min(cap, med2) if cap > 0 else med2
+        k_up = min(k_down, self.plan(s_up, n)[0])
+        if limit < gate.max and cnt2 >= 30 and k_up > limit and (k_up >= limit * 1.2 or k_up >= gate.max) \
+                and now - self.last_change >= 30:
+            new = min(gate.max, k_up, limit + max(1, limit // 4))
+            if new > limit:
+                gate.set_limit(new)
+                self.last_change = now
+                log("parallel", "速度恢复 (过去 %d 秒中位数 %s/s), 并发上限 %d -> %d (设定最大 %d)" % (
+                    int(min(self.window, cnt)), convert_size(med, 2), limit, new, gate.max))
 
 
 class LineSelector:
@@ -1263,7 +1420,9 @@ class Client:
                  nodata_timeout=NODATA_TIMEOUT, cooldown=HOST_COOLDOWN, cool_fails=COOL_FAILS,
                  transfers=1, race_width=RACE_WIDTH, hedge_after=HEDGE_AFTER, smart_retries=SMART_RETRIES,
                  cap_after=CAP_AFTER, cap_window=CAP_WINDOW, slow_drop=SLOW_DROP,
-                 smart_slow_secs=SMART_SLOW_SECS, cap_keep=0, timeout_factor=TIMEOUT_FACTOR, timeout_max=0):
+                 smart_slow_secs=SMART_SLOW_SECS, cap_keep=0, timeout_factor=TIMEOUT_FACTOR, timeout_max=0,
+                 par_min=PAR_MIN, slice_time=PAR_SLICE_TIME, par_window=PAR_WINDOW, auto_parallel=True,
+                 slice_time_max=PAR_SLICE_TIME_MAX):
         self.cfg_path = cfg_path
         self.parallel = parallel if parallel > 0 else 20
         self.transfers = max(1, int(transfers))
@@ -1299,6 +1458,9 @@ class Client:
         self._mon_stop = None
         self.netmon = NetMonitor(G_METER, cap_after, cap_window, slow_drop, smart_slow_secs, cap_keep)
         self.netmon.on_long_slow = self.activate_smart
+        self.netmon.act_keep = max(PAR_WINDOW, float(par_window)) + 60
+        self.gate = Gate(self.total_conc)  # 总并发闸门, 速度很低时被自动调小
+        self.governor = ParallelGovernor(self, self.gate, par_min, slice_time, par_window, auto_parallel, slice_time_max)
         self.probes_fixed = int(probes) if probes and probes > 0 else 0
 
         # -host 支持多条线路 (逗号分隔), 每个分片随机选一条
@@ -1332,7 +1494,7 @@ class Client:
 
     def calc_probe_slots(self):
         """同时测速的分片数: 智能, 至少 MIN_PROBES (5) 个; 并发分片多时按 1/4 增加; 总速度偏低时增加到 1/2。-probes 可固定。"""
-        total = max(1, self.total_conc)
+        total = max(1, self.gate.limit)  # 按当前并发上限算 (速度很低时并发被调小了, 测速分片也要跟着少)
         if self.probes_fixed:
             n = self.probes_fixed
         else:
@@ -1426,7 +1588,7 @@ class Client:
         if spd >= share * (1.0 - self.netmon.drop):
             return None  # 这个分片的速度不算慢, 不用追加
         with self.hlock:
-            if self.hedges_active >= self.hedge_limit:
+            if self.hedges_active >= max(2, self.gate.limit // 2):
                 return None
         avoid = set(race.all_hosts()) | self.health.dead_set()
         cand = None
@@ -1465,6 +1627,7 @@ class Client:
                 try:
                     self.netmon.tick(time.time(), G_ACTIVE.get())
                     self._report_timeout()
+                    self.governor.tick(time.time())
                     sel = self.selector
                     if sel is not None:
                         sel.slots = self.calc_probe_slots()
@@ -2203,6 +2366,8 @@ class Client:
             def worker(seq):
                 if stop.is_set():
                     return
+                if not self.gate.acquire(stop):  # 总并发闸门: 速度很低时并发上限会被自动调小, 新分片在这里排队
+                    return
                 off = seq * block
                 n = min(block, max(0, size - off))
                 src = (local, off, n)
@@ -2261,6 +2426,7 @@ class Client:
                     return
                 finally:
                     G_ACTIVE.add(-1)
+                    self.gate.release()
                     if VERBOSE:
                         slice_end(seq)
                     with st_lock:
@@ -2310,6 +2476,8 @@ class Client:
                         eta = fmt_elapsed(remain / spd) if spd > 1024 else "--"
                         cap_txt = (" 网速上限 %s/s%s" % (convert_size(self.netmon.cap, 2), " 偏低" if self.netmon.is_slow() else "")
                                    ) if self.netmon.cap > 0 else ""
+                        if self.gate.limit < self.gate.max:
+                            cap_txt += " 并发上限 %d/%d (速度很低已自动调小)" % (self.gate.limit, self.gate.max)
                         log(fid, "↑ %s/%s (%.1f%%) 实时 %s/s 平均 %s/s 活跃 %d 片 完成 %d/%d 重试 %d 次 用时 %s ETA %s%s" % (
                             convert_size(sent, 2), convert_size(size, 2), sent * 100.0 / size if size else 100.0,
                             convert_size(spd, 2), convert_size(avg, 2), act, dn, len(need), rt,
@@ -2829,7 +2997,18 @@ def main():
                    help="本地文件/通配符/目录, 可多个。" + DIR_HELP_NOTE + "; 目录以 / 结尾只传内容, 否则保留目录名")
     p.add_argument("-dest", "--dest", dest="dest", default="/", help="网盘目录, 默认 /")
     p.add_argument("-policy", "--policy", default=SIZE)
-    p.add_argument("-parallel", "--parallel", type=int, default=20, help="单个文件的分片并发数, 默认 20")
+    p.add_argument("-parallel", "--parallel", type=int, default=20,
+                   help="单个文件的分片并发数 (最大值), 默认 20。速度很低导致分片要传很久时会被自动强制调小, 速度恢复后加回")
+    p.add_argument("-parallel-min", "--parallel-min", dest="parallel_min", type=int, default=PAR_MIN,
+                   help="自动调小并发时最少保留多少个并发 (所有文件合计), 默认 %d" % PAR_MIN)
+    p.add_argument("-slice-time", "--slice-time", dest="slice_time", type=float, default=PAR_SLICE_TIME,
+                   help="目标: 每个分片多少秒内传完, 默认 %d。网速上限/过去 10 分钟速度中位数低到并发多了每片要传更久, 就把并发调小到刚好满足; "
+                        "速度太低连最少并发也达不到时, 这个目标会自动调大 (最大 -slice-time-max)" % PAR_SLICE_TIME)
+    p.add_argument("-slice-time-max", "--slice-time-max", dest="slice_time_max", type=float, default=PAR_SLICE_TIME_MAX,
+                   help="速度太低时目标耗时自动调大的上限, 默认 %d 秒; 到这个上限还传不完, 并发会降到 1" % PAR_SLICE_TIME_MAX)
+    p.add_argument("-parallel-window", "--parallel-window", dest="parallel_window", type=float, default=PAR_WINDOW,
+                   help="自动调并发时看过去多少秒的上传速度中位数, 默认 %d (10 分钟)" % PAR_WINDOW)
+    p.add_argument("-noautoparallel", "--noautoparallel", action="store_true", help="关闭速度很低时自动调小并发")
     p.add_argument("-transfers", "--transfers", type=int, default=4, help="同时上传的文件数, 默认 4 (同时分片请求数约为 transfers x parallel)")
     p.add_argument("-norapid", "--norapid", action="store_true")
     p.add_argument("-md5", "--md5", type=bool_arg, default=True)
@@ -2926,6 +3105,11 @@ def main():
     if args.switch_conn < 1 or args.switch_slow < 1 or args.line_top < 1:
         print("-switch-conn / -switch-slow / -line-top 必须 >= 1", file=sys.stderr)
         return 2
+    if args.slice_time_max < args.slice_time:
+        args.slice_time_max = args.slice_time
+    if args.parallel_min < 1 or args.slice_time <= 0 or args.parallel_window < 60:
+        print("-parallel-min 必须 >= 1, -slice-time 必须 > 0, -parallel-window 必须 >= 60", file=sys.stderr)
+        return 2
     if args.timeout_factor < 1 or args.timeout_max < 0:
         print("-timeout-factor 必须 >= 1, -timeout-max 必须 >= 0", file=sys.stderr)
         return 2
@@ -3012,11 +3196,19 @@ def main():
                     transfers=transfers, race_width=args.race, hedge_after=args.hedge_after,
                     smart_retries=args.smart_retries, cap_after=args.cap_after, cap_window=args.cap_window,
                     slow_drop=args.slow_drop, smart_slow_secs=args.smart_slow_secs, cap_keep=args.cap_keep,
-                    timeout_factor=args.timeout_factor, timeout_max=args.timeout_max)
+                    timeout_factor=args.timeout_factor, timeout_max=args.timeout_max,
+                    par_min=args.parallel_min, slice_time=args.slice_time, par_window=args.parallel_window,
+                    auto_parallel=not args.noautoparallel, slice_time_max=args.slice_time_max)
     print("[0] 线路冷却: %s" % (
         "同一条线路连续 %d 次完全连不上 (无数据/握手失败) 冷却 %d 秒 (所有模式生效; 速度低造成的失败不冷却)" % (
             client.health.fails, int(client.health.cooldown))
         if client.health.cooldown > 0 else "关闭"))
+    if client.governor.enabled:
+        print("[0] 自动调并发: 开启, 最大并发 %d (-parallel x -transfers); 网速上限/过去 %d 秒上传速度中位数低到分片要传超过 %d 秒时强制调小, 最少 %d; 速度太低时目标耗时自动调大 (最大 %d 秒, 再低并发降到 1); 速度恢复后逐步加回" % (
+            client.gate.max, int(client.governor.window), int(client.governor.target), client.governor.min_limit,
+            int(client.governor.target_max)))
+    else:
+        print("[0] 自动调并发: 关闭 (-noautoparallel)")
     if client.slice_timeout:
         print("[0] 分片时限: 最低 %d 秒, 速度低时自动调大 = 分片大小 / 每片速度 x %g + %d 秒 (%s); 无数据判定最低 %s 秒, 速度低时也自动调大" % (
             int(client.slice_timeout), client.timeout_factor, TIMEOUT_EXTRA,
@@ -3102,10 +3294,11 @@ def main():
             now = time.time()
             avg = max(G_METER.total, 0) / max(now - started, 1e-3)
             cap = client.netmon.cap
+            lim = (", 并发上限 %d/%d" % (client.gate.limit, client.gate.max)) if client.gate.limit < client.gate.max else ""
             print("[进度] 已完成 %d/%d 个文件, 已上传 %s / %s, 实时 %s/s, 平均 %s/s, 用时 %s%s" % (
                 finished[0], len(picked), convert_size(max(G_METER.total, 0), 2), convert_size(plan_bytes, 2),
                 convert_size(spd, 2), convert_size(avg, 2), fmt_elapsed(now - started),
-                (", 网速上限 %s/s%s" % (convert_size(cap, 2), " (偏低)" if client.netmon.is_slow() else "")) if cap > 0 else ""))
+                (", 网速上限 %s/s%s" % (convert_size(cap, 2), " (偏低)" if client.netmon.is_slow() else "")) if cap > 0 else "") + lim)
 
     if QUIET and not VERBOSE:
         threading.Thread(target=global_progress, daemon=True).start()
