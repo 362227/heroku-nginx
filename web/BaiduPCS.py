@@ -101,14 +101,22 @@
 #   保护: 降并发后 60 秒, 如果总速度跟着掉了 40% 以上 (说明是单连接限速, 不是带宽瓶颈, 并发多反而更快), 就恢复原并发, 10 分钟内不再强制调小。
 #   -noautoparallel 可以关闭。
 #
-# 分片时限自动调大 (新, 速度低时必须调大, 否则永远传不完):
-#   -timeout (默认 60 秒) 只是 "最低时限"。有了速度估计 (上传 5 秒后, 取最近 60 秒总速度的中位数) 以后, 每个分片的时限变成
-#       max(-timeout, 分片大小 / 每片速度 x 3 + 10 秒)      每片速度 = 总速度 / 正在上传的分片数
-#   例如总速度 400KB/s、20 个分片并发 -> 每片 20KB/s, 4MB 分片的时限约 640 秒。速度恢复后时限自动降回来。
-#   这个时限每秒重新计算, 正在传的分片也跟着变, 不会因为一开始速度还没测出来被误杀。
+# 分片时限 (-timeout, 默认 60 秒) 和 "40% 概率自动调大":
+#   速度很低时分片必须能等得更久, 否则永远传不完; 但如果每次尝试都等很久, 刚好分到慢线路的分片会卡很久很久才换线路
+#   (尤其是指定了 -host, 刚开始上传很慢, 要等全部超时才恢复), 所以每次分片尝试 (包括每一轮重试换线路) 都重新掷一次:
+#     - 40% (-ext-prob) 概率 "时限自动调大": 时限 = max(-timeout, 分片大小 / 每片速度 x 3 + 10 秒), 每片速度 = 参考总速度 / 正在上传的分片数。
+#       参考总速度随机取 (应对网络波动): 最高网速的 2/3, 或过去 5 分钟里 "连续 10 秒中位数" 的最高值。例: 参考 400KB/s、20 个分片 -> 每片 20KB/s,
+#       4MB 分片的时限约 640 秒。刚开始上传两个都还没有时用最近 60 秒的中位数, 都没有就按没调大处理。
+#       无数据判定 (-nodata-timeout) 也同理: 速度低时至少等 3 x (32KB 发完所需时间), 否则低速下会被当成 "没有数据" 误杀。
+#     - 60% 概率不调大: 还是以前的逻辑, 到 -timeout (和 -nodata-timeout) 就换线路重试。
+#   每一轮重试换线路都会重新比较 (无限次), 速度正常时自动调大算出来的时限不比 -timeout 长, 等于没调大。
+#   保证: 所有正在上传的分片 (>= 2 个) 不会同时都在自动调大下上传。如果正好都是, 就把上传进度最小的分片立刻换线路重试 (这一次不自动调大)。
+#   只剩 1 个分片时不强制, 否则网速真的很低时永远传不完。
+#   立刻换到更快的线路: 自动调大且正在上传的分片, 每秒按 "剩余时间 vs 换到当前更快的线路 (比如 c2, 看每个连接的速度) 重新传需要的时间"
+#   比较, 重新传所需时间不到继续传完所需时间的 60%, 就立刻取消换过去重试 (不算失败, 这一次也不自动调大), 并同时把并发上限调大回设定的最大值
+#   (5 分钟内不再因为速度低强制调小)。同一个分片两次立刻换线路至少隔 30 秒; 这个比较需要线路择优 (没有 -nosmart / -rotatehost)。
 #   速度过低时没有硬上限 (-timeout-max 默认 0 = 不限; 设了也不会低于 -timeout), -timeout-factor 可改倍数。
-#   无数据判定 (-nodata-timeout) 同理: 速度低时至少等 3 x (32KB 发完所需时间), 否则低速下会被当成 "没有数据" 误杀。
-#   连接/握手阶段的超时和 socket 超时也用同样的自动值。
+#   连接/握手阶段的超时和 socket 超时也用同样的值 (没调大的就是原来的)。
 #
 # 零速度快速判定 (-nodata-timeout, 默认 6 秒, 速度低时自动调大):
 #   分片还没发完时, 连续 6 秒没有任何新数据 (包括连接/握手阶段一个字节都没发出去) 就立刻中断本次尝试, 不再等 -timeout 的整体时限。
@@ -199,6 +207,11 @@ POOL_MAX = 24  # 测速候选线路上限
 TAIL_SLICES = 0  # 0 = 自动: 只要还没传完的分片数少于并发上限 (空出了并发名额) 就算 "最后几个分片"; 设数字则再限制不超过这么多
 TAIL_SLOW = 1.0 / 3  # 末尾时当前速度低于最高网速的这个比例, 才算 "慢很多很多"
 HEDGE_AFTER = 5  # 总速度偏低时, 一个分片传了多少秒还没传完 (且比应有速度慢) 才追加并发线路
+EXT_PROB = 0.4  # 每次分片尝试有这么大概率 "时限自动调大", 其余 (60%) 仍按 -timeout 到点就换线路重试 (以前的逻辑)
+REROUTE_MIN_AGE = 15  # 调大时限的分片这一轮至少跑了这么多秒, 才会比较要不要立刻换到更快的线路
+REROUTE_GAIN = 0.6  # 换到更快线路重新传所需时间 < 继续传完所需时间的这个比例, 才立刻换
+REROUTE_COOLDOWN = 30  # 同一个分片两次立刻换线路之间至少隔这么多秒
+MAX_REROLL = 40  # 同一轮里最多连续立刻换线路这么多次
 QUIET = False  # 多文件并发时关闭每个文件各自的 \r 进度行
 VERBOSE = False  # -v: 详细输出
 PRINT_LOCK = threading.Lock()
@@ -454,6 +467,7 @@ class NetMonitor:
         self.act_samples = collections.deque()  # 有分片在上传的那些秒的 (时间, 速度), 用来估计当前总速度
         self.act_keep = PAR_WINDOW + 60  # 保留多少秒
         self.samples = collections.deque()  # (时间, 当秒速度)
+        self.med_hist = collections.deque()  # 有分片在上传时每秒的 (时间, 最近 window 秒中位数), 用来取过去 5 分钟的最高中位数
         now = time.time()
         self.t_start = now
         self.last_t = now
@@ -480,6 +494,13 @@ class NetMonitor:
         if len(vals) < 5:
             return 0.0
         return statistics.median(vals)
+
+    def peak5(self, now=None):
+        """过去 5 分钟里 "连续 window 秒速度中位数" 的最高值 (稳定的高速度, 不是瞬时尖峰); 没有数据返回 0。"""
+        now = now or time.time()
+        with self.lock:
+            vals = [m for t, m in self.med_hist if t > now - 300]
+        return max(vals) if vals else 0.0
 
     def med_speed(self, window, now=None):
         """最近 window 秒里有分片在上传的那些秒的速度中位数。返回 (中位数, 样本数)。"""
@@ -513,6 +534,10 @@ class NetMonitor:
             recent = [s for t, s in self.samples if t > now - self.window]
             med = statistics.median(recent) if len(recent) >= max(3, int(self.window * 0.8)) else None
             self.med = med or 0.0
+            if active > 0 and med is not None:
+                self.med_hist.append((now, med))
+            while self.med_hist and self.med_hist[0][0] < now - 300:
+                self.med_hist.popleft()
 
             if not self.armed:
                 if med is not None and active > 0 and med > self.warm_best:
@@ -618,6 +643,21 @@ class ParallelGovernor:
         self.last_change = 0.0
         self.hold_until = 0.0
         self.pending = None
+
+    def boost(self, now=None):
+        """发现更快的线路时调大并发上限 (恢复到设定的最大值), 5 分钟内不再因为速度低强制调小。"""
+        if not self.enabled:
+            return
+        now = now or time.time()
+        gate = self.gate
+        if gate.limit >= gate.max:
+            return
+        old = gate.limit
+        gate.set_limit(gate.max)
+        self.pending = None
+        self.hold_until = now + 300
+        self.last_change = now
+        log("parallel", "发现更快的线路, 并发上限 %d -> %d (设定最大 %d), 5 分钟内不再强制调小" % (old, gate.max, gate.max))
 
     def plan(self, s, n):
         """速度 s (B/s)、分片大小 n 下的并发上限。返回 (并发数, 实际目标秒数)。
@@ -875,6 +915,31 @@ class LineManager:
                 h = self._fallback(dead)
             self.live[h] = self.live.get(h, 0) + 1
             return h
+
+    def best_recent(self, avoid=(), now=None, window=60, min_samples=15, fresh=120):
+        """当前最快线路每个连接的速度 (B/s): 最近 window 秒有足够记录、最近 fresh 秒内还在用的线路里最快的;
+        都没有就用优选线路过去 10 分钟的平均。返回 (线路, 速度) 或 None。用来判断卡住的分片要不要立刻换到更快的线路。"""
+        now = now or time.time()
+        with self.lock:
+            dead = self.c.health.dead_set()
+            best = None
+            for h, dq in self.series.items():
+                if h in avoid or h in dead or not dq or now - dq[-1][0] > fresh:
+                    continue
+                vals = [per for (t, tot, per, a) in dq if t > now - window]
+                if len(vals) >= min_samples:
+                    v = sum(vals) / len(vals)
+                    if best is None or v > best[1]:
+                        best = (h, v)
+            if best is None:
+                for m in self.mains:
+                    h = m["host"]
+                    if h in avoid or h in dead:
+                        continue
+                    st = self.stat(h, window=600, now=now)
+                    if st and (best is None or st[1] > best[1]):
+                        best = (h, st[1])
+            return best
 
     def order_for_hedge(self, avoid=()):
         """末尾给分片追加并发线路时的候选顺序: 优选线路在前, 其余按稳定速度从高到低。"""
@@ -1268,7 +1333,7 @@ class Inflight:
         self.tick = 0
         self.explained = False
 
-    def begin(self, key, seq, host, cancel, size, budget=None):
+    def begin(self, key, seq, host, cancel, size, budget=None, ext=False, ref=0.0):
         now = time.time()
         with self.lock:
             self.items[key] = {
@@ -1280,6 +1345,8 @@ class Inflight:
                 "sent": 0,
                 "size": size,
                 "budget": budget,
+                "ext": ext,  # 这次尝试是否 "时限自动调大"
+                "ref": ref,  # 自动调大时用的参考总速度
             }
 
     def add(self, key, n):
@@ -1300,11 +1367,11 @@ class Inflight:
         """每秒由 guard 线程调用一次。
         - nodata (默认 6 秒): 数据还没发完时, 连续这么久没有任何新字节 (含一个字节都没发出去) -> 立刻中断
         - timeout (-timeout): 单次尝试总时限, 到点不管快慢都中断 (数据发完后等服务器响应也受它限制)
-        timeout / nodata 可以是数字, 也可以是函数 f(分片大小) -> 秒 (速度低时自动调大, 每秒重新算, 在传的分片也跟着变)。"""
+        timeout / nodata 可以是数字, 也可以是函数 f(分片大小, 是否自动调大, 参考速度) -> 秒 (速度低时自动调大, 每秒重新算, 在传的分片也跟着变)。"""
         if not callable(timeout) and not callable(nodata) and not (timeout and timeout > 0) and not (nodata and nodata > 0):
             return
-        tf = timeout if callable(timeout) else (lambda size, v=timeout: v)
-        nf = nodata if callable(nodata) else (lambda size, v=nodata: v)
+        tf = timeout if callable(timeout) else (lambda size, ext, ref, v=timeout: v)
+        nf = nodata if callable(nodata) else (lambda size, ext, ref, v=nodata: v)
         now = time.time()
         self.tick += 1
         with self.lock:
@@ -1318,8 +1385,8 @@ class Inflight:
                 spd = st["sent"] / el if el >= 0.3 else 0.0
                 if el >= 5 and spd > 0:
                     by_host.setdefault(st["host"], []).append(spd)
-                budget = st.get("budget") or tf(st["size"])
-                nd = nf(st["size"])
+                budget = st.get("budget") or tf(st["size"], st["ext"], st["ref"])
+                nd = nf(st["size"], st["ext"], st["ref"])
                 fully_sent = st["size"] > 0 and st["sent"] >= st["size"]
                 if budget and el >= budget:
                     st["cancel"].set("超过时限 %ds" % int(budget), "deadline")
@@ -1402,8 +1469,11 @@ class SliceRace:
     谁先上传成功谁赢, 其余的立刻中断 (关 socket), 不再传这个分片。被中断的线路不算失败。
     每条线路各自一个线程; 调用 run() 的线程负责等结果, 并按 hedge_fn 的判断追加新线路。"""
 
-    def __init__(self, client, remote, upload_id, seq, src, agg, inflight, limit, report, rnd, on_partial, lg, label):
+    def __init__(self, client, remote, upload_id, seq, src, agg, inflight, limit, report, rnd, on_partial, lg, label,
+                 force_plain=False):
         self.c = client
+        self.force_plain = force_plain  # True: 这一轮的尝试一律不自动调大时限 (立刻换线路重试时)
+        self.rerolled = None  # 被立刻换线路时 {"host": 新线路, "why": 原因}
         self.remote, self.upload_id, self.seq, self.src = remote, upload_id, seq, src
         self.agg, self.inflight, self.limit = agg, inflight, limit
         self.report, self.rnd, self.on_partial = report, rnd, on_partial
@@ -1427,8 +1497,10 @@ class SliceRace:
         with self.cv:
             if self.winner is not None:
                 return False
+            ext, ref = self.c.roll_extension(self.force_plain)  # 每次尝试都重新掷一次: 40% 概率时限自动调大
             it = {"aid": self.next_aid, "host": host, "cancel": Cancel(), "t0": time.time(), "res": None,
-                  "stat": {"sent": 0}, "hedge": hedge, "thread": None}
+                  "stat": {"sent": 0, "ext": ext, "ref": ref}, "hedge": hedge, "thread": None,
+                  "ext": ext, "ref": ref, "sent": 0}
             self.next_aid += 1
             self.items.append(it)
             self.last_launch = it["t0"]
@@ -1448,13 +1520,14 @@ class SliceRace:
         # 没有 guard (inflight 为空) 时才用开始时算出的时限的 2 倍当保底
         deadline = (t0 + self.limit * 2) if (self.limit and self.inflight is None) else None
         if self.inflight is not None:
-            self.inflight.begin(key, self.seq, host, cancel, self.src[2], None)
+            self.inflight.begin(key, self.seq, host, cancel, self.src[2], None, it["ext"], it["ref"])
         lm = c.lines  # 线路管理: 每秒按线路统计每个连接的平均速度
         if lm is not None:
             lm.enter(host)
 
         def prog(k):
             self.agg.add(aid, k)
+            it["sent"] = max(0, it["sent"] + k)
             if k > 0:
                 if self.inflight is not None:
                     self.inflight.add(key, k)
@@ -1499,9 +1572,9 @@ class SliceRace:
             return
 
         e = res["err"]
-        if cancel.kind == "lost":
-            res["lost"] = True  # 输了竞速, 不算失败: 不动线路冷却/连续计数
-            if self.on_partial and sent > 0 and el >= 3:
+        if cancel.kind in ("lost", "reroll"):
+            res["lost"] = True  # 输了竞速 / 被立刻换线路: 不算失败, 不动线路冷却/连续计数
+            if cancel.kind == "lost" and self.on_partial and sent > 0 and el >= 3:
                 try:
                     self.on_partial(host, sent, el)  # 没传完, 按已传部分估个速度给智能择优参考
                 except Exception:
@@ -1659,7 +1732,8 @@ class Client:
                  smart_slow_secs=SMART_SLOW_SECS, timeout_factor=TIMEOUT_FACTOR, timeout_max=0,
                  par_min=PAR_MIN, slice_time=PAR_SLICE_TIME, par_window=PAR_WINDOW, auto_parallel=True,
                  slice_time_max=PAR_SLICE_TIME_MAX, tail_slices=TAIL_SLICES, tail_slow=TAIL_SLOW,
-                 line_round=LINE_ROUND, line_verify=LINE_VERIFY, line_ramp=LINE_RAMP, min_line_samples=MIN_LINE_SAMPLES):
+                 line_round=LINE_ROUND, line_verify=LINE_VERIFY, line_ramp=LINE_RAMP, min_line_samples=MIN_LINE_SAMPLES,
+                 ext_prob=EXT_PROB):
         self.cfg_path = cfg_path
         self.parallel = parallel if parallel > 0 else 20
         self.transfers = max(1, int(transfers))
@@ -1671,6 +1745,8 @@ class Client:
         self.timeout_max = max(0.0, float(timeout_max or 0))  # 0 = 不设上限
         self.cur_block = 0  # 当前分片大小, 监控线程用它报告自动时限
         self._tlog = None
+        self.ext_prob = min(1.0, max(0.0, float(ext_prob)))  # 每次尝试 "时限自动调大" 的概率, 其余按 -timeout 到点换线路
+        self.last_reroute = {}  # 分片序号 -> 上次立刻换线路的时间
         self.conn_switch = max(1, int(conn_switch))  # 连续几次连不上就换线路
         self.slow_switch = max(1, int(slow_switch))  # 分片连续几次太慢就换线路
         self.ladder_top = max(1, int(ladder_top))  # 阶梯起点 c<ladder_top>
@@ -1723,35 +1799,65 @@ class Client:
             if not self.cfg.get(k):
                 raise SystemExit("config 中 %s 不能为空" % " / ".join(need))
 
-    def eff_timeout(self, n=0):
-        """分片的单次尝试时限 (秒)。-timeout 是最低值; 有速度估计后按 '分片大小 / 每片速度 x 倍数 + 10 秒' 自动调大,
-        速度越低时限越长, 否则低速下永远传不完。-timeout 0 (关闭时限) 返回 None。"""
+    def ext_refs(self):
+        """时限自动调大时可选的参考总速度: 最高网速的 2/3, 或过去 5 分钟的最高中位数 (每次尝试随机取一个, 应对网络波动);
+        两个都还没有 (刚开始上传) 时用最近 60 秒的中位数; 都没有返回空列表 (按未知处理)。"""
+        opts = []
+        b = self.netmon.best()
+        if b > 0:
+            opts.append(b * 2.0 / 3.0)
+        p5 = self.netmon.peak5()
+        if p5 > 0:
+            opts.append(p5)
+        if not opts:
+            r = self.netmon.ref_speed()
+            if r > 0:
+                opts.append(r)
+        return opts
+
+    def roll_extension(self, force_plain=False):
+        """每次分片尝试 (包括每一轮重试换线路) 都重新掷一次: ext_prob (40%) 概率 "时限自动调大", 其余 60% 按 -timeout
+        到点就换线路重试 (以前的逻辑)。返回 (是否自动调大, 自动调大用的参考总速度)。force_plain 时一律不调大。"""
+        if force_plain or not self.slice_timeout or random.random() >= self.ext_prob:
+            return False, 0.0
+        opts = self.ext_refs()
+        if not opts:
+            return False, 0.0
+        return True, random.choice(opts)
+
+    def attempt_timeout(self, n, ext=False, ref=0.0):
+        """一次分片尝试的时限 (秒)。没自动调大的就是 -timeout (到点换线路重试); 自动调大的按
+        '分片大小 / 每片速度 x 倍数 + 10 秒' (每片速度 = 参考总速度 / 正在上传的分片数), 不会低于 -timeout。-timeout 0 返回 None。"""
         base = self.slice_timeout
         if not base:
             return None
-        ref = self.netmon.ref_speed()
-        if ref > 0 and n > 0:
-            per = ref / max(1, G_ACTIVE.get())  # 每个在传的分片分到的速度
+        if ext and ref > 0 and n > 0:
+            per = ref / max(1, G_ACTIVE.get())
             need = n / max(per, 1e-3) * self.timeout_factor + TIMEOUT_EXTRA
             if self.timeout_max > 0:
                 need = min(need, self.timeout_max)
             base = max(base, need)
         return base
 
-    def eff_nodata(self, n=0):
-        """无数据判定秒数: 默认 -nodata-timeout; 速度低时至少等 3 x (NODATA_CHUNK 发完所需时间), 但不超过分片时限。"""
+    def attempt_nodata(self, n, ext=False, ref=0.0):
+        """无数据判定秒数: 默认 -nodata-timeout; 只有自动调大的尝试, 速度低时才至少等 3 x (NODATA_CHUNK 发完所需时间), 但不超过时限。"""
         base = self.nodata_timeout
         if not base:
             return None
-        ref = self.netmon.ref_speed()
-        if ref > 0:
+        if ext and ref > 0:
             per = ref / max(1, G_ACTIVE.get())
             adapted = 3.0 * NODATA_CHUNK / max(per, 1e-3)
-            t = self.eff_timeout(n)
+            t = self.attempt_timeout(n, ext, ref)
             if t:
                 adapted = min(adapted, t)
             base = max(base, adapted)
         return base
+
+    def is_extended(self, it, n):
+        """这次尝试的时限真的被自动调大了 (掷中了 40% 并且算出来的时限明显长于 -timeout)。"""
+        if not it.get("ext") or not self.slice_timeout:
+            return False
+        return self.attempt_timeout(n, True, it["ref"]) > self.slice_timeout * 1.05
 
     def first_host(self):
         """没有线路管理时 (-nosmart / -rotatehost), 分片第一次尝试用的线路: 指定了多条就随机选一条 (冷却中的跳过), 否则默认 c2。"""
@@ -1877,28 +1983,128 @@ class Client:
                     self.governor.tick(now)
                     if self.lines is not None:
                         self.lines.tick(now)
+                    self.reroute_tick(now)
                 except Exception as e:
                     log("cap", "监控线程出错: %s" % e)
 
         threading.Thread(target=loop, daemon=True).start()
 
     def _report_timeout(self):
-        """速度低到分片时限被自动调大 (或恢复) 时打印一条, 变化超过 25% 才再打印。"""
+        """速度低到分片时限会被自动调大 (或恢复) 时打印一条, 变化超过 25% 才再打印。"""
         n = self.cur_block
-        if not n or not self.slice_timeout:
+        if not n or not self.slice_timeout or self.ext_prob <= 0:
             return
-        t = self.eff_timeout(n)
-        if t > self.slice_timeout * 1.05:
-            if self._tlog is None or abs(t - self._tlog) / self._tlog > 0.25:
-                ref = self.netmon.ref_speed()
-                per = ref / max(1, G_ACTIVE.get())
-                log("timeout", "速度较低 (总速度约 %s/s, 每片约 %s/s), %s 分片的时限自动调大到 %ds (最低 %ds), 无数据判定 %ds" % (
-                    convert_size(ref, 2), convert_size(per, 2), convert_size(n, 2), int(t), int(self.slice_timeout),
-                    int(self.eff_nodata(n) or 0)))
-                self._tlog = t
+        refs = self.ext_refs()
+        if not refs:
+            return
+        t_hi = self.attempt_timeout(n, True, min(refs))
+        t_lo = self.attempt_timeout(n, True, max(refs))
+        if t_hi > self.slice_timeout * 1.05:
+            if self._tlog is None or abs(t_hi - self._tlog) / self._tlog > 0.25:
+                b, p5 = self.netmon.best(), self.netmon.peak5()
+                log("timeout", "速度较低: %s 分片每次尝试有 %d%% 概率时限自动调大到 %d~%d 秒 (参考速度随机取: 最高网速的 2/3 = %s/s, 过去 5 分钟最高中位数 = %s/s), "
+                    "其余 %d%% 仍按 -timeout %d 秒到点换线路重试" % (
+                        convert_size(n, 2), int(round(self.ext_prob * 100)), int(t_lo), int(t_hi),
+                        convert_size(b * 2.0 / 3.0, 2), convert_size(p5, 2),
+                        int(round((1 - self.ext_prob) * 100)), int(self.slice_timeout)))
+                self._tlog = t_hi
         elif self._tlog is not None:
-            log("timeout", "速度恢复, 分片时限降回 %ds" % int(self.slice_timeout))
+            log("timeout", "速度恢复, 分片时限不再需要自动调大 (-timeout %d 秒)" % int(self.slice_timeout))
             self._tlog = None
+
+    # ---------- 立刻换线路重试 ----------
+
+    def _attempt_speed(self, it, now):
+        """一次尝试最近 10 秒的速度 (不足 3 秒用整体平均)。"""
+        sp = it.setdefault("spd", collections.deque())
+        sp.append((now, it["sent"]))
+        while len(sp) > 2 and sp[1][0] <= now - 10:
+            sp.popleft()
+        t0, b0 = sp[0]
+        dt = now - t0
+        if dt >= 3:
+            return max(0.0, (it["sent"] - b0) / dt)
+        el = now - it["t0"]
+        return it["sent"] / el if el >= 1 else 0.0
+
+    def reroll(self, race, host, why):
+        """让一个分片立刻换线路重试: 取消它这一轮所有的尝试 (不算失败), upload_slice 马上开下一轮, 下一轮不自动调大时限。"""
+        with race.cv:
+            if race.winner is not None or race.rerolled is not None:
+                return False
+            alive = [it for it in race.items if it["res"] is None]
+            if not alive:
+                return False
+            avoid = set(it["host"] for it in race.items) | self.health.dead_set()
+            if host is None:
+                if self.lines is not None:
+                    for h in self.lines.order_for_hedge(avoid):
+                        if h not in avoid:
+                            host = h
+                            break
+                if host is None:
+                    host = ladder_pick(0, self.ladder_top, avoid)[0]
+            race.rerolled = {"host": host, "why": why}
+        self.last_reroute[race.seq] = time.time()
+        for it in alive:
+            it["cancel"].set("立刻换线路重试: %s" % why, "reroll")
+        log("reroute", "分片 %d 立刻换线路重试: %s -> 线路 %s (%s)" % (
+            race.seq + 1, "+".join(short_host(it["host"]) for it in alive), short_host(host), why))
+        return True
+
+    def reroute_tick(self, now):
+        """每秒检查正在上传的分片 (只针对时限自动调大的):
+        A) 保证至少有一个分片不在自动调大下上传: 所有在传的分片 (>= 2 个) 都在自动调大时, 把上传进度最小的立刻换线路重试
+           (只剩 1 个分片时不强制, 否则网速真的很低时永远传不完)
+        B) 自动调大的分片, 如果换到当前更快的线路 (比如 c2) 重新传完所需时间 < 继续传完所需时间的 60%, 就立刻换过去, 并同时调大并发上限。"""
+        if not self.slice_timeout:
+            return
+        with self.hlock:
+            races = list(self.races)
+        active = []
+        for r in races:
+            with r.cv:
+                alive = [it for it in r.items if it["res"] is None]
+                ok = r.winner is None and r.rerolled is None and bool(alive)
+            if not ok:
+                continue
+            for it in alive:
+                it["speed"] = self._attempt_speed(it, now)
+            active.append((r, alive))
+        if not active:
+            return
+
+        def extended(r, alive):
+            return all(self.is_extended(it, r.src[2]) for it in alive)
+
+        # A) 至少一个不在自动调大下
+        if len(active) >= 2 and not any(not extended(r, al) for r, al in active):
+            r, al = min(active, key=lambda x: x[0].agg.best / max(1, x[0].src[2]))
+            self.reroll(r, None, "所有在传的分片都在时限自动调大下, 进度最小的 (%.0f%%) 换线路重试, 保证至少一个不在自动调大下" % (
+                100.0 * r.agg.best / max(1, r.src[2])))
+            return
+        # B) 换到更快的线路更划算
+        if self.lines is None:
+            return
+        dead = self.health.dead_set()
+        for r, al in active:
+            if not extended(r, al) or now - r.t0 < REROUTE_MIN_AGE:
+                continue
+            if now - self.last_reroute.get(r.seq, 0.0) < REROUTE_COOLDOWN:
+                continue
+            fast = self.lines.best_recent(set(r.all_hosts()) | dead, now)
+            if not fast:
+                continue
+            h, vf = fast
+            size = r.src[2]
+            v = max(it.get("speed", 0.0) for it in al)
+            t_rem = max(0, size - r.agg.best) / max(v, 1.0)
+            t_new = size / max(vf, 1.0) + 3.0
+            if t_new < t_rem * REROUTE_GAIN:
+                if self.reroll(r, h, "%s 每个连接 %s/s, 重新传约 %s, 比继续传完约 %s 快很多; 当前约 %s/s" % (
+                        short_host(h), convert_size(vf, 1), fmt_elapsed(t_new), fmt_elapsed(t_rem), convert_size(v, 1))):
+                    self.governor.boost(now)  # 同时调大并发上限
+                    return
 
     def stop_monitor(self):
         if self._mon_stop is not None:
@@ -2185,14 +2391,16 @@ class Client:
         try:
             # 直接用 http.client: 这样 guard 线程能在 cancel 时关掉 socket, 卡住的 connect 之后的 send/recv 会立刻断开。
             # 连接/握手阶段的超时用 nodata_timeout (默认 6 秒), 连上之后 socket 超时改回 -timeout。
-            connect_to = self.eff_nodata(n) or self.eff_timeout(n)
+            ext = bool(stat and stat.get("ext"))  # 这次尝试是否 "时限自动调大"; 没调大的用 -timeout / -nodata-timeout (以前的逻辑)
+            ref = (stat or {}).get("ref", 0.0)
+            connect_to = self.attempt_nodata(n, ext, ref) or self.attempt_timeout(n, ext, ref)
             conn = http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=connect_to,
                                                context=ssl.create_default_context())
             if cancel is not None:
                 cancel.attach(conn)
             conn.connect()
             if conn.sock is not None:
-                conn.sock.settimeout(self.eff_timeout(n))
+                conn.sock.settimeout(self.attempt_timeout(n, ext, ref))
             conn.request("POST", path, body=body, headers={
                 "User-Agent": UA,
                 "Content-Type": "multipart/form-data; boundary=%s" % boundary,
@@ -2290,22 +2498,37 @@ class Client:
                 else:
                     extra = ladder_take(lad, self.ladder_top, width - 1, avoid)  # c10 c9 c8 ...
                 round_hosts += extra
-            limit = self.eff_timeout(n)  # 最低 -timeout, 速度低时按分片大小和速度自动调大 (之后每秒重新算)
-            if lg:
-                lg("%s 开始 %s 线路 %s%s 第 %d/%d 次%s%s" % (
-                    label, convert_size(n, 2), "+".join(short_host(h) for h in round_hosts),
-                    (" (%s)" % tag) if tag and i == 0 else "", i + 1, SLICE_RETRY,
-                    (" 时限 %ds" % int(limit)) if limit else "",
-                    " [%d 条线路并发, 先传完的赢]" % len(round_hosts) if len(round_hosts) > 1 else ""))
-            if on_round:
-                on_round(round_hosts, i)
+            limit = self.slice_timeout  # 没自动调大的尝试就是这个时限; 每次尝试有 ext_prob 概率自动调大 (见 roll_extension)
+            plain_next = False
+            rerolls = 0
+            while True:
+                if lg:
+                    lg("%s 开始 %s 线路 %s%s 第 %d/%d 次%s%s%s" % (
+                        label, convert_size(n, 2), "+".join(short_host(h) for h in round_hosts),
+                        (" (%s)" % tag) if tag and i == 0 else "", i + 1, SLICE_RETRY,
+                        (" 时限 %ds" % int(limit)) if limit else "",
+                        (" (%d%% 概率自动调大)" % int(round(self.ext_prob * 100))) if (limit and not plain_next and self.ext_prob > 0)
+                        else (" (这次不自动调大)" if plain_next else ""),
+                        " [%d 条线路并发, 先传完的赢]" % len(round_hosts) if len(round_hosts) > 1 else ""))
+                if on_round:
+                    on_round(round_hosts, i)
 
-            race = SliceRace(self, remote, upload_id, seq, src, agg, inflight, limit, report, i, on_partial, lg, label)
-            hedge_fn = None
-            if width > 1:
-                pool = hosts if self.rotate_host else None
-                hedge_fn = lambda r, lad=lad, pool=pool: self._hedge_host(r, lad, pool)
-            race.run(round_hosts, hedge_fn, on_hedge)
+                race = SliceRace(self, remote, upload_id, seq, src, agg, inflight, limit, report, i, on_partial, lg, label,
+                                 force_plain=plain_next)
+                hedge_fn = None
+                if width > 1:
+                    pool = hosts if self.rotate_host else None
+                    hedge_fn = lambda r, lad=lad, pool=pool: self._hedge_host(r, lad, pool)
+                race.run(round_hosts, hedge_fn, on_hedge)
+                rr = race.rerolled
+                if race.winner is None and rr is not None and rerolls < MAX_REROLL:
+                    # 被立刻换线路重试: 不算失败 (不动冷却/连续计数, 不等待), 马上换线路开下一轮, 这一轮不自动调大时限
+                    rerolls += 1
+                    plain_next = True
+                    host = rr["host"]
+                    round_hosts = [host]
+                    continue
+                break
 
             w = race.winner
             if w is not None:
@@ -2730,7 +2953,7 @@ class Client:
 
         def guard():
             while not pstop.wait(1):
-                inflight.poll(self.eff_timeout if self.slice_timeout else None, self.eff_nodata if self.nodata_timeout else None,
+                inflight.poll(self.attempt_timeout if self.slice_timeout else None, self.attempt_nodata if self.nodata_timeout else None,
                               None, lambda m: log(fid, m), total_slices)
 
         t = threading.Thread(target=printer, daemon=True)
@@ -3271,6 +3494,8 @@ def main():
     p.add_argument("-timeout", "--timeout", type=float, default=60.0,
                    help="每次分片尝试的最低时限, 默认 60 秒。到点无论快慢都中断本次尝试 (算一次 '太慢', 不冷却线路)。"
                         "速度低时会按 '分片大小 / 每片速度 x -timeout-factor + 10 秒' 自动调大, 不会被这个值卡死。0 表示关闭时限")
+    p.add_argument("-ext-prob", "--ext-prob", dest="ext_prob", type=float, default=EXT_PROB,
+                   help="每次分片尝试 (含每一轮重试换线路) '时限自动调大' 的概率, 默认 %g (40%%); 其余 %g 还是以前的逻辑, 到 -timeout 就换线路重试。0 = 从不调大, 1 = 总是调大" % (EXT_PROB, 1 - EXT_PROB))
     p.add_argument("-timeout-factor", "--timeout-factor", dest="timeout_factor", type=float, default=TIMEOUT_FACTOR,
                    help="自动调大时限的倍数, 默认 %g: 时限 = 分片大小 / 每片速度 x 倍数 + 10 秒" % TIMEOUT_FACTOR)
     p.add_argument("-timeout-max", "--timeout-max", dest="timeout_max", type=float, default=0,
@@ -3366,6 +3591,9 @@ def main():
     if args.line_round < 30 or args.line_verify < 10 or args.tail_slices < 0 or not (0 < args.tail_slow < 1):
         print("-line-round 必须 >= 30, -line-verify 必须 >= 10, -tail-slices 必须 >= 0, -tail-slow 必须在 0 和 1 之间", file=sys.stderr)
         return 2
+    if not (0 <= args.ext_prob <= 1):
+        print("-ext-prob 必须在 0 和 1 之间", file=sys.stderr)
+        return 2
     if args.timeout_factor < 1 or args.timeout_max < 0:
         print("-timeout-factor 必须 >= 1, -timeout-max 必须 >= 0", file=sys.stderr)
         return 2
@@ -3397,12 +3625,12 @@ def main():
     if VERBOSE:
         print("[v] 详细模式已开启; 参数: parallel=%d transfers=%d policy=%s timeout=%s norapid=%s md5=%s rotatehost=%s host=%s "
               "smart=%s prefer=%s probes=%d norefresh=%s switch-conn=%d switch-slow=%d line-top=%d apifallback=%s nodata-timeout=%s "
-              "race=%d hedge-after=%s cap-after=%s cap-window=%d slow-drop=%.4f smart-slow-secs=%d smart-retries=%d timeout-factor=%g timeout-max=%g" % (
+              "race=%d hedge-after=%s cap-after=%s cap-window=%d slow-drop=%.4f smart-slow-secs=%d smart-retries=%d timeout-factor=%g timeout-max=%g ext-prob=%g" % (
                   args.parallel, args.transfers, args.policy, args.timeout, args.norapid, args.md5, args.rotatehost,
                   args.host or "-", args.smart and not args.nosmart, args.prefer or "-", args.probes, args.norefresh,
                   args.switch_conn, args.switch_slow, args.line_top, args.apifallback, args.nodata_timeout,
                   args.race, args.hedge_after, args.cap_after, args.cap_window, args.slow_drop,
-                  args.smart_slow_secs, args.smart_retries, args.timeout_factor, args.timeout_max))
+                  args.smart_slow_secs, args.smart_retries, args.timeout_factor, args.timeout_max, args.ext_prob))
         if filt.rules:
             print("[v] 过滤规则 (按顺序): %s" % " | ".join(r.text() for r in filt.rules))
 
@@ -3456,7 +3684,7 @@ def main():
                     par_min=args.parallel_min, slice_time=args.slice_time, par_window=args.parallel_window,
                     auto_parallel=not args.noautoparallel, slice_time_max=args.slice_time_max,
                     tail_slices=args.tail_slices, tail_slow=args.tail_slow, line_round=args.line_round,
-                    line_verify=args.line_verify)
+                    line_verify=args.line_verify, ext_prob=args.ext_prob)
     print("[0] 线路冷却: %s" % (
         "同一条线路连续 %d 次完全连不上 (无数据/握手失败) 冷却 %d 秒 (所有模式生效; 速度低造成的失败不冷却)" % (
             client.health.fails, int(client.health.cooldown))
@@ -3468,10 +3696,13 @@ def main():
     else:
         print("[0] 自动调并发: 关闭 (-noautoparallel)")
     if client.slice_timeout:
-        print("[0] 分片时限: 最低 %d 秒, 速度低时自动调大 = 分片大小 / 每片速度 x %g + %d 秒 (%s); 无数据判定最低 %s 秒, 速度低时也自动调大" % (
-            int(client.slice_timeout), client.timeout_factor, TIMEOUT_EXTRA,
-            "上限 %d 秒" % int(client.timeout_max) if client.timeout_max else "不设上限",
-            int(client.nodata_timeout) if client.nodata_timeout else "关闭"))
+        print("[0] 分片时限: -timeout %d 秒 (无数据判定 %s 秒); 每次尝试 (含每轮重试换线路) 有 %d%% 概率时限自动调大 = 分片大小 / 每片速度 x %g + %d 秒 (%s; "
+              "参考总速度随机取: 最高网速的 2/3 或过去 5 分钟最高中位数), 其余 %d%% 还是以前的逻辑, 到点就换线路重试; "
+              "保证至少一个分片不在调大下, 都调大了就把进度最小的立刻换线路; 调大的分片遇到更快的线路会按剩余时间决定要不要立刻换过去并调大并发上限" % (
+                  int(client.slice_timeout), int(client.nodata_timeout) if client.nodata_timeout else "关闭",
+                  int(round(client.ext_prob * 100)), client.timeout_factor, TIMEOUT_EXTRA,
+                  "上限 %d 秒" % int(client.timeout_max) if client.timeout_max else "不设上限",
+                  int(round((1 - client.ext_prob) * 100))))
     print("[0] 线路阶梯: 连续 %d 次连不上%s就换 c%d -> c%d -> ... -> c2 -> c -> d%s; 普通接口阶梯切换: %s" % (
         client.conn_switch,
         "或分片连续 %d 次太慢" % client.slow_switch if not client.rotate_host else "",
