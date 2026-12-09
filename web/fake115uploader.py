@@ -2322,7 +2322,7 @@ def build_parser():
             "-j 是同时上传的文件数。单个文件的分片必须按顺序传，不能并发。\n"
             "--max N 对每个通配符参数分别限量，默认按最新修改时间选取，可用 --max-order 改成 size / name。\n"
             "网速「实时」是最近 1 秒内实际上传的速度，不是从开始算的平均速度。\n"
-            "低速重试默认开启：整批合计速度连续 10 秒低于 5 MB/s 就断开正在上传的文件并重试，次数无限（--slow-retry 0）。\n"
+            "低速重试默认开启：整批合计速度连续 25 秒低于 6 MB/s 就断开正在上传的文件并重试，次数无限（--slow-retry 0）。\n"
             "断点存档的 uploadId 如果在 OSS 上已失效（404 NoSuchUpload），会自动删除存档 json 并从头重新上传，最多 3 次。\n"
             "Colab：用 %run 运行时每个正在传的文件各占一行并原地刷新；用 !python 运行只能单行刷新。\n"
             "两种方式都只保留报错、重试等日志，成功等常规日志不刷屏。"
@@ -2357,12 +2357,12 @@ def build_parser():
                         help="配合 --max 选文件的顺序：mtime=最新修改优先（默认），size=最大优先，name=文件名升序")
     parser.add_argument("--prefix", default="", metavar="前缀",
                         help="给上传到 115 的文件名加前缀，只改网盘上的名字，本地文件不动；不影响文件夹名")
-    parser.add_argument("--min-speed", dest="min_speed", type=parse_speed, default="5M", metavar="速度",
-                        help="低速阈值，默认 5M（整批合计速度：所有正在上传的文件加起来）。\n"
+    parser.add_argument("--min-speed", dest="min_speed", type=parse_speed, default="6M", metavar="速度",
+                        help="低速阈值，默认 6M（整批合计速度：所有正在上传的文件加起来）。\n"
                              "支持 K、K/s、KB/s、M、M/s、MB/s、G，不区分大小写；只写数字按 MB/s。\n"
                              "例：--min-speed 8M、--min-speed 500K/s")
-    parser.add_argument("--slow-secs", dest="slow_secs", type=float, default=10.0, metavar="秒",
-                        help="连续低于阈值多少秒就断开重试，默认 10")
+    parser.add_argument("--slow-secs", dest="slow_secs", type=float, default=25.0, metavar="秒",
+                        help="连续低于阈值多少秒就断开重试，默认 25")
     parser.add_argument("--slow-per-file", dest="slow_per_file", action="store_true",
                         help="低速检测改为按单个文件判断（默认按整批合计速度）")
     parser.add_argument("--refresh", dest="refresh", type=float, default=3.0, metavar="秒",
@@ -2783,7 +2783,7 @@ def run_self_tests():
     ns = parser.parse_args(["-m", "-j", "4", "-c", "0", "-http-proxy", "http://127.0.0.1:1", "-recursive", "a.zip"])
     assert ns.m and ns.jobs == 4 and ns.c == "0" and ns.http_proxy.startswith("http") and ns.recursive
     assert ns.max_per == 0 and ns.max_order == "mtime"
-    assert ns.min_speed == 5 * 1024 * 1024 and ns.slow_secs == 10.0 and ns.slow_retry == 0 and not ns.no_slow_retry
+    assert ns.min_speed == 6 * 1024 * 1024 and ns.slow_secs == 25.0 and ns.slow_retry == 0 and not ns.no_slow_retry
     ns = parser.parse_args(["-m", "--max", "5", "--max-order", "size", "a.zip"])
     assert ns.max_per == 5 and ns.max_order == "size"
     ns = parser.parse_args(["-m", "--min-speed", "8", "--slow-secs", "15", "--slow-retry", "20", "a.zip"])
