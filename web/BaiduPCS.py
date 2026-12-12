@@ -7,6 +7,7 @@
 #   python3 baidu-upload.py -file '/content/gofile-dl/bd/*.*' -dest /备份/
 #   python3 baidu-upload.py -file ./a.zip -dest /备份/ -v        # 详细模式: 每个分片进度/实时速度/重试情况
 #   python3 baidu-upload.py -file ./a.zip -host c2,c10,d         # 指定多条线路, 每个分片随机选一条
+#   python3 baidu-upload.py -file './*.zip' -dest /备份/ -e         # 上传成功后删除本地文件
 #
 # 文件过滤 (语法同 rclone, 先用 -n 预览再上传):
 #   python3 baidu-upload.py -file './*' -exclude '*.tmp' -exclude '*.part' -n
@@ -3501,6 +3502,8 @@ def main():
     p.add_argument("-timeout-max", "--timeout-max", dest="timeout_max", type=float, default=0,
                    help="自动调大后的时限上限 (秒), 默认 0 = 不限; 速度过低时设上限可能导致永远传不完, 不建议; 设了也不会低于 -timeout")
     p.add_argument("-norefresh", "--norefresh", action="store_true", help="只用 config 里的 access_token, 绝不刷新 (过期直接报错); 此时不要求 client_id/secret/refresh_token")
+    p.add_argument("-e", "--delete", dest="delete_after", action="store_true",
+                   help="上传成功 (且校验通过) 后删除本地文件; 跳过的 (网盘已有同名同大小) 和失败的不会删; -n 预览模式不会删")
     p.add_argument("-switch-conn", "--switch-conn", dest="switch_conn", type=int, default=CONN_SWITCH,
                    help="连续这么多次连不上就换线路 (c10 -> c9 -> c8 ...), 默认 %d; 对普通接口和分片都生效" % CONN_SWITCH)
     p.add_argument("-switch-slow", "--switch-slow", dest="switch_slow", type=int, default=SLOW_SWITCH,
@@ -3763,8 +3766,16 @@ def main():
                 if not path_legal(part):
                     raise RuntimeError("%s 路径含有非法字符" % path)
             remote = posixpath.join(base, remote_rel)
+            fsize = os.path.getsize(path)  # 要在删除前取, 删了就取不到了
             n, skipped = client.upload(fid, path, remote, args.policy, scan, scan)
-            return fid, "skip" if skipped else "ok", remote, os.path.getsize(path), n, None
+            if args.delete_after and not skipped:
+                # client.upload() 内部已经 verify_remote 校验过网盘上的同名文件和大小, 走到这里才删
+                try:
+                    os.remove(path)
+                    print("[%s] 已删除本地文件: %s" % (fid, path))
+                except OSError as e:
+                    print("[%s] 删除本地文件失败: %s: %s" % (fid, path, e), file=sys.stderr)
+            return fid, "skip" if skipped else "ok", remote, fsize, n, None
         except Exception as e:
             return fid, "bad", None, 0, 0, e
 
