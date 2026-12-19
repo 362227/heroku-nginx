@@ -23,7 +23,7 @@ const { promisify } = require('util');
 
 const writeAsync = promisify(fs.write);
 
-const VERSION = '2.8.2';
+const VERSION = '2.9.0';
 const CTRL_SUFFIX = '.fdctrl';
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -63,6 +63,7 @@ const ZH = {
   throttled: '服务器限制并发: {n} 个连接被拒绝(403/限流)后退出, 实际并发约 {m}',
   'persist-denied': '持续被服务器拒绝 (HTTP {status})',
   'unknown-opt': '不支持的参数, 已忽略: {opt}',
+  'tail-reconnect': '最后 {pct}% 速度过慢 (当前 {cur}/s, 峰值 {peak}/s), 已持续 {secs}s, 断开并重连 {n} 条连接',
 };
 
 const EN = {
@@ -96,6 +97,7 @@ const EN = {
   throttled: 'Server limits concurrency: {n} connection(s) were refused (403/throttle) and retired, effective concurrency ~{m}',
   'persist-denied': 'Persistently refused by server (HTTP {status})',
   'unknown-opt': 'Unsupported option, ignored: {opt}',
+  'tail-reconnect': 'Last {pct}% is too slow (now {cur}/s, peak {peak}/s) for {secs}s, reconnecting {n} connection(s)',
 };
 
 function useZh() {
@@ -1399,6 +1401,7 @@ async function downloadInner(args, url, gid, sourceCycle) {
     }
 
     const work = [...pieces];
+    const slots = new Set(); // 当前活动连接的 AbortController
     let ipIndex = 0;
     const nextIp = () => (sourceCycle.length ? sourceCycle[ipIndex++ % sourceCycle.length] : null);
 
@@ -1415,7 +1418,7 @@ async function downloadInner(args, url, gid, sourceCycle) {
         while (!stop.signal.aborted && work.length) {
           const [start, end] = work.shift();
           try {
-            await fetchPiece(args, finalUrl, headers, ssl, cookies, nextIp(), fd, progress, start, end, stop.signal, wid);
+            await fetchPiece(args, finalUrl, headers, ssl, cookies, nextIp(), fd, progress, start, end, stop.signal, wid, slots);
             strikes = 0;
           } catch (err) {
             if (!(err instanceof PieceRetry)) throw err;
@@ -1493,6 +1496,61 @@ async function downloadInner(args, url, gid, sourceCycle) {
       }
     };
 
+    // ---- 尾部慢速自动重连 ----
+    const tailOn = !args.noTailReconnect && meta.size !== null && meta.acceptRanges === true;
+    const TAIL_WINDOW = 15; // 秒
+    const samples = [];
+    let peak = 0;
+    let slowSecs = 0;
+    let sampleAt = performance.now();
+    let sampleBytes = progress.total();
+    const median = (arr) => {
+      const s = [...arr].sort((a, b) => a - b);
+      const m = s.length >> 1;
+      return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+    };
+    const notice = (msg) => {
+      if (tty && shown) {
+        process.stderr.write('\x1b[2A\r\x1b[J'); // 擦掉进度条, 消息打完再重画
+        shown = false;
+      } else if (!tty) {
+        process.stderr.write('\n');
+      }
+      eprint(msg);
+    };
+    const sampleTick = () => {
+      const now = performance.now();
+      const dt = (now - sampleAt) / 1000;
+      if (dt < 1) return;
+      const curr = progress.total();
+      const speed = (curr - sampleBytes) / dt;
+      sampleAt = now;
+      sampleBytes = curr;
+      samples.push(speed);
+      if (samples.length > TAIL_WINDOW) samples.shift();
+      // 峰值 = 15 秒滚动中位数的历史最大值, 单秒瞬时高速会被中位数过滤掉
+      if (samples.length === TAIL_WINDOW) peak = Math.max(peak, median(samples));
+      const inTail = curr >= meta.size * (1 - args.tailPercent / 100);
+      if (inTail && peak > 0 && speed * args.tailSlowFactor <= peak) slowSecs += dt;
+      else slowSecs = 0;
+      if (slowSecs >= args.tailSlowSecs) {
+        const n = slots.size;
+        if (n > 0) {
+          notice(
+            t('tail-reconnect', {
+              pct: args.tailPercent,
+              cur: formatSize(speed),
+              peak: formatSize(peak),
+              secs: Math.round(slowSecs),
+              n,
+            })
+          );
+          for (const c of [...slots]) c.abort();
+        }
+        slowSecs = 0;
+      }
+    };
+
     if (tty) process.stderr.write('\x1b[?25l');
     try {
       while (running > 0 && !interrupt.signal.aborted) {
@@ -1501,6 +1559,13 @@ async function downloadInner(args, url, gid, sourceCycle) {
           await persist();
         } catch {
           /* 进度保存失败不影响下载 */
+        }
+        if (tailOn) {
+          try {
+            sampleTick();
+          } catch {
+            /* ignore */
+          }
         }
         if (meta.size && progress.total() >= meta.size) break;
         await wait(args.repaintGap, allDone.signal);
@@ -1564,8 +1629,9 @@ async function pwrite(fd, data, offset) {
  * - 401/404/410: FatalError, 整个下载失败。
  * - 403/429/5xx: 抛 PieceRetry, 由 worker 把剩余部分放回队列, 其他连接接手。
  * - 网络错误: 本地重试 maxTries 次, 仍失败则抛 PieceRetry。
+ * - 尾部慢速重连: slots 里的 controller 被 abort 时, 不计失败, 从当前位置重新发 Range 请求。
  */
-async function fetchPiece(args, url, headers, ssl, cookies, sourceIp, fd, progress, start, end, signal, wid) {
+async function fetchPiece(args, url, headers, ssl, cookies, sourceIp, fd, progress, start, end, signal, wid, slots) {
   const timeout = Math.max(args.pullTimeout, 1);
   const parsed = urlsplit(url);
   const proxy = resolveProxy(args.proxy, parsed.scheme, parsed.host);
@@ -1576,10 +1642,18 @@ async function fetchPiece(args, url, headers, ssl, cookies, sourceIp, fd, progre
     const hdrs = { ...headers };
     const ranged = end !== null || pos > 0;
     if (ranged) hdrs.Range = end === null ? `bytes=${pos}-` : `bytes=${pos}-${end - 1}`;
+    // 每次连接一个独立的 controller: 总中断或"尾部慢速重连"都会触发它
+    const local = new AbortController();
+    const onMain = () => local.abort();
+    signal.addEventListener('abort', onMain, { once: true });
+    slots.add(local);
     try {
       if (args.verbose) eprint(`worker ${wid} GET ${hdrs.Range || 'full'} ${url}`);
-      const resp = await httpRequest('GET', url, hdrs, timeout, ssl, proxy, sourceIp, args.maxRedirects, cookies, signal);
+      const resp = await httpRequest('GET', url, hdrs, timeout, ssl, proxy, sourceIp, args.maxRedirects, cookies, local.signal);
+      const onLocal = () => resp.close(); // 中断时直接关掉连接, 让 read() 立刻抛错
+      local.signal.addEventListener('abort', onLocal, { once: true });
       try {
+        if (local.signal.aborted) throw new Interrupted();
         const { status, reason, finalUrl } = resp;
         if ([401, 404, 410].includes(status)) {
           throw new FatalError(errMsg(new HttpFailure(status, reason, finalUrl)));
@@ -1595,6 +1669,7 @@ async function fetchPiece(args, url, headers, ssl, cookies, sourceIp, fd, progre
           throw new FatalError('server ignored Range; cannot resume this segment');
         }
         while (!signal.aborted) {
+          if (local.signal.aborted) throw new Interrupted();
           if (end !== null && pos >= end) return;
           let buf = await resp.read();
           if (buf === null) break;
@@ -1608,15 +1683,24 @@ async function fetchPiece(args, url, headers, ssl, cookies, sourceIp, fd, progre
         if (end === null || pos >= end) return;
         throw new HttpFailure(0, 'short read', url);
       } finally {
+        local.signal.removeEventListener('abort', onLocal);
         resp.close();
       }
     } catch (err) {
       if (signal.aborted) return;
       if (err instanceof FatalError || err instanceof PieceRetry) throw err;
+      if (local.signal.aborted) {
+        // 主动重连: 不计失败次数, 从 pos 接着下
+        if (args.verbose) eprint(`worker ${wid} reconnect at ${pos}`);
+        continue;
+      }
       tries += 1;
       if (args.verbose) eprint(`worker ${wid} ${errMsg(err)}`);
       if (tries >= args.maxTries) throw new PieceRetry(pos, 0, errMsg(err));
       if (await wait(args.retryGap, signal)) return;
+    } finally {
+      slots.delete(local);
+      signal.removeEventListener('abort', onMain);
     }
   }
 }
@@ -1666,7 +1750,9 @@ const USAGE = `usage: fd [-h] [-c] [-f] [-d DIRECTORY] [-x CONNECTIONS] [-o OUT]
           [--repaint-gap REPAINT_GAP] [--pull-timeout PULL_TIMEOUT]
           [-m MAX_TRIES] [--browser] [-y] [-v] [--accept-invalid-certs]
           [--accept-invalid-hostnames] [--max-redirects MAX_REDIRECTS]
-          [--cookie-store] [--progress-width PROGRESS_WIDTH] [--ip IPS]
+          [--cookie-store] [--no-tail-reconnect] [--tail-percent N]
+          [--tail-slow-factor N] [--tail-slow-secs N]
+          [--progress-width PROGRESS_WIDTH] [--ip IPS]
           URL [URL ...]
 `;
 
@@ -1719,6 +1805,10 @@ options:
   --cookie-store        记住 Set-Cookie 并在后续请求带上
   --progress-width PROGRESS_WIDTH
                         进度条宽度
+  --no-tail-reconnect   关闭"尾部慢速自动重连" (默认开启)
+  --tail-percent N      进入尾部的剩余比例, 默认 3 (即最后 3%)
+  --tail-slow-factor N  比峰值慢多少倍算慢, 默认 5
+  --tail-slow-secs N    持续多少秒后断开重连, 默认 20
   --ip IPS              绑定本地 IP, 可重复
 
 示例:
@@ -1768,6 +1858,10 @@ const OPTIONS = [
   [['--cookie-store'], 'cookieStore', 'flag'],
   [['--progress-width'], 'progressWidth', 'int'],
   [['--ip'], 'ips', 'list'],
+  [['--no-tail-reconnect'], 'noTailReconnect', 'flag'],
+  [['--tail-percent'], 'tailPercent', 'int'],
+  [['--tail-slow-factor'], 'tailSlowFactor', 'int'],
+  [['--tail-slow-secs'], 'tailSlowSecs', 'int'],
 ];
 
 const KNOWN = new Map();
@@ -1873,6 +1967,10 @@ function parseDownloadArgs(argv) {
     cookieStore: false,
     progressWidth: null,
     ips: [],
+    noTailReconnect: false,
+    tailPercent: 3,
+    tailSlowFactor: 5,
+    tailSlowSecs: 20,
   };
   const label = (opt) => opt.names.join('/');
   const assign = (opt, value) => {
@@ -1971,6 +2069,9 @@ function parseArgs(argv) {
   if (ns.minChunkSize < 1) parserError('--min-chunk-size 必须 >= 1');
   if (ns.maxChunkSize < 0) parserError('--max-chunk-size 必须 >= 0');
   if (ns.retireAfter < 1) parserError('--retire-after 必须 >= 1');
+  if (ns.tailPercent < 1 || ns.tailPercent > 100) parserError('--tail-percent 必须在 1~100');
+  if (ns.tailSlowFactor < 2) parserError('--tail-slow-factor 必须 >= 2');
+  if (ns.tailSlowSecs < 1) parserError('--tail-slow-secs 必须 >= 1');
   if (ns.out && ns.urls.length !== 1) parserError(t('bad-out'));
   return ns;
 }
