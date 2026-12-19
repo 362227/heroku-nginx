@@ -367,36 +367,29 @@ class SlowGuard:
 
 
 class BatchMonitor(SlowGuard):
-    """整批低速检测：把所有正在传输的文件的字节合在一起算速度。
-    合计速度连续 secs 秒低于 min_bps 就判定这一批过慢，generation 加 1，
-    每个正在上传的文件在下一次收到数据时各自抛 SlowSpeedError，断开并重试。
-    只有一个文件在传时，效果和单文件检测一样。"""
+    IDLE_RESET = 5.0   # 空闲超过这么久才重新计时
 
     def __init__(self, min_bps, secs):
         self.lock = threading.Lock()
         self.active = 0
         self.generation = 0
         self.message = ""
+        self.idle_since = None
         super().__init__(min_bps, secs)
 
-    def configure(self, min_bps, secs):
-        with self.lock:
-            self.min_bps = float(min_bps)
-            self.secs = float(secs)
-            self.enabled = self.min_bps > 0 and self.secs > 0
-
     def enter(self):
-        """有一个文件开始真正传输。从没人传变成有人传时，重新开始计时，不把空档算成低速。"""
         with self.lock:
             if self.active == 0:
-                SlowGuard.reset(self)
+                now = time.monotonic()
+                if self.idle_since is None or now - self.idle_since > self.IDLE_RESET:
+                    SlowGuard.reset(self)
             self.active += 1
 
     def leave(self):
         with self.lock:
             self.active = max(0, self.active - 1)
             if self.active == 0:
-                SlowGuard.reset(self)
+                self.idle_since = time.monotonic()
 
     def feed_batch(self, nbytes):
         with self.lock:
